@@ -6,7 +6,16 @@
 - `X-Robots-Tag: noindex,nofollow`
 - etc
 
-Note: this library has nothing to do with robots.txt and is not responsible for parsing any HTML.
+> [!IMPORTANT]
+> This library has nothing to do with robots.txt ([RFC 9309](https://rfc-editor.org/info/rfc9309/)) and is not responsible for parsing any HTML.
+
+> [!CAUTION]
+> Date arguments -- such as for `RobotDirective.UNAVAILABLE_AFTER` -- are parsed using [`Date.parse()`](https://mdn.io/Date/parse),
+> which may support nonstandard dates and formats not supported by the major crawlers, making this **unsuitable as a validator**.
+> If you need date validation, consider submitting a pull request.
+>
+> In addition to the above, [RFC 822's comments](https://rfc-editor.org/rfc/rfc822.html#section-3.4.3) are not supported here and it's currently
+> unknown whether crawlers support them.
 
 ## Install
 
@@ -39,7 +48,7 @@ robots.is(RobotDirective.NO_INDEX, {
 A lower-level parser for working with rules directly.
 
 ```js
-import splitRules, { RobotDirective } from 'robot-directives/splitRules';
+import splitRules from 'robot-directives/splitRules';
 
 splitRules('googlebot: nofollow,noindex');
 //-> [{ bot: 'googlebot', directive: RobotDirective.NO_FOLLOW, … }, { bot: 'googlebot', directive: RobotDirective.NO_INDEX, … }]

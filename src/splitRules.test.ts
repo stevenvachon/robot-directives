@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
   COMMA,
   COLON,
@@ -116,10 +116,9 @@ export class MissingArgumentFixtures extends Error {
   }
 }
 
-beforeAll(() => vi.stubEnv('TZ', 'UTC'));
-
 it('has exports', () => {
   expectTypeOf<import('./splitRules.ts').RobotRule>().toBeObject();
+  expectTypeOf<import('./splitRules.ts').SplitRulesOptions>().toBeObject();
   return expect(import('./splitRules.ts')).resolves.toMatchObject({
     default: splitRules,
     InvalidDirectiveArgumentError,
@@ -455,7 +454,7 @@ describe('edge cases', () => {
         directiveRaw: directive,
       },
     ]);
-    expectSplitRules(rule, true).toEqual([
+    expectSplitRules(rule, { trimSpecialTrailingSpace: true }).toEqual([
       {
         bot,
         botIndexEnd: botTrimmedIndexEnd,
@@ -480,7 +479,7 @@ describe('edge cases', () => {
       const rules = `${whitespace}${directiveUntrimmed}:${argumentRaw}${whitespace}`;
       expect(rules.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
       expect(rules.slice(argumentIndexStart, argumentIndexEnd)).toBe(argumentRaw);
-      expectSplitRules(rules, true).toEqual([
+      expectSplitRules(rules, { trimSpecialTrailingSpace: true }).toEqual([
         {
           argument,
           argumentIndexEnd,
@@ -765,6 +764,32 @@ describe('edge cases', () => {
               },
             ])
           );
+          if (directive === RobotDirective.UNAVAILABLE_AFTER) {
+            const date = '2001-01-01';
+            expectSplitRules(`${appendColon(bot)}${directive}:,${whitespace}${date}`).toEqual([
+              {
+                bot,
+                botIndexEnd,
+                botIndexStart,
+                botRaw: bot,
+                directive,
+                directiveIndexEnd: expect.any(Number),
+                directiveIndexStart: expect.any(Number),
+                directiveRaw: directive,
+                error: expect.any(MissingDirectiveArgumentError),
+              },
+              {
+                bot,
+                botIndexEnd,
+                botIndexStart,
+                botRaw: bot,
+                directiveIndexEnd: expect.any(Number),
+                directiveIndexStart: expect.any(Number),
+                directiveRaw: date,
+                error: expect.any(UnknownDirectiveError),
+              },
+            ]);
+          }
         })
       )
     ));
@@ -1371,7 +1396,72 @@ describe('edge cases', () => {
           },
         ]);
       })();
+      (() => {
+        const bot1 = Fixture.GOOGLE_BOT;
+        const bot1IndexEnd = bot1.length;
+        const bot1IndexStart = 0;
+        const rule1Index = bot1IndexEnd + 1 + whitespace.length; // +1 for colon
+        const rule2Index = rule1Index + 1 + whitespace.length; // +1 for comma
+        const erroneousColonIndex = rule2Index;
+        const bot2 = Fixture.BING_BOT;
+        const bot2IndexStart = erroneousColonIndex + 1; // +1 for colon
+        const bot2IndexEnd = bot2IndexStart + bot2.length;
+        const directive = RobotDirective.NO_INDEX;
+        const directiveIndexStart = bot2IndexEnd + 1; // +1 for colon
+        const directiveIndexEnd = directiveIndexStart + directive.length;
+        expectSplitRules(`${bot1}:${whitespace},${whitespace}:${bot2}:${directive}`).toEqual([
+          {
+            bot: bot1,
+            botIndexEnd: bot1IndexEnd,
+            botIndexStart: bot1IndexStart,
+            botRaw: bot1,
+            error: expect.objectContaining({
+              constructor: MissingDirectiveError,
+              index: rule1Index,
+            }),
+          },
+          {
+            bot: bot1,
+            botIndexEnd: bot1IndexEnd,
+            botIndexStart: bot1IndexStart,
+            botRaw: bot1,
+            error: expect.objectContaining({
+              constructor: MissingDirectiveError,
+              index: rule2Index,
+            }),
+          },
+          {
+            bot: bot1,
+            botIndexEnd: bot1IndexEnd,
+            botIndexStart: bot1IndexStart,
+            botRaw: bot1,
+            error: expect.objectContaining({
+              constructor: UnexpectedTokenError,
+              index: erroneousColonIndex,
+              token: COLON,
+            }),
+          },
+          {
+            bot: bot2,
+            botIndexEnd: bot2IndexEnd,
+            botIndexStart: bot2IndexStart,
+            botRaw: bot2,
+            directive,
+            directiveIndexEnd,
+            directiveIndexStart,
+            directiveRaw: directive,
+          },
+        ]);
+      })();
     }));
+
+  it('handles resource-intensive input via an error', () => {
+    const rule = `${RobotDirective.UNAVAILABLE_AFTER}: Jan 1 2001 GMT`;
+    expectSplitRules(`${rule}${',GMT'.repeat(8_000)}`).toEqual([{ error: expect.any(RangeError) }]);
+    expectSplitRules(rule, { maxInputLength: rule.length - 1 }).toEqual([
+      { error: expect.any(RangeError) },
+    ]);
+  });
 
   it('handles empty input', () =>
     Fixture.WHITESPACES.forEach(whitespace => expectSplitRules(whitespace).toEqual([])));
@@ -1383,8 +1473,8 @@ describe('edge cases', () => {
         argumentRaw: '2026-02-30',
       },
       {
-        argument: Date.parse('2000-01-01'),
-        argumentRaw: '0',
+        argument: new Date(2000, 0, 1).getTime(), // Local timezone
+        argumentRaw: '0', // Will parse with local timezone
       },
     ].forEach(({ argument, argumentRaw }) =>
       expectSplitRules(`${RobotDirective.UNAVAILABLE_AFTER}:${argumentRaw}`).toEqual([

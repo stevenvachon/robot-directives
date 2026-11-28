@@ -13,8 +13,12 @@ export { MaxImagePreview, RobotDirectiveAffirmation, RobotDirectiveNegation } fr
 
 export { RobotDirective };
 
-/** Matches a numeric directive argument. */
-const NUMERIC_ARGUMENT = /^-?\d+$/;
+type Delimiter = typeof COLON | typeof COMMA;
+
+enum ParsingPhase {
+  ARGUMENT,
+  DIRECTIVE,
+}
 
 enum RobotRuleKey {
   ARGUMENT = 'argument',
@@ -98,11 +102,45 @@ export interface RobotRule {
     | InvalidDirectiveArgumentError
     | MissingDirectiveError
     | MissingDirectiveArgumentError
+    | RangeError
     | UnexpectedDirectiveArgumentError
     | UnexpectedTokenError
     | UnknownDirectiveError
     | undefined;
 }
+
+/** A span of text followed by a possible delimiter. */
+interface Segment {
+  /** The character following the segment, or `undefined` at the end of input. */
+  delimiter: Delimiter | undefined;
+  /**
+   * The exclusive index where the segment ends within the input, including trailing
+   * whitespace and excluding any delimiter.
+   */
+  indexEnd: number;
+  /**
+   * The inclusive index where the segment starts within the input, including leading
+   * whitespace.
+   */
+  indexStart: number;
+}
+
+export interface SplitRulesOptions {
+  /**
+   * The maximum number of characters allowed as to prevent excessive parsing resource usage.
+   * @default 1024
+   */
+  maxInputLength?: number;
+  /**
+   * When `true`, any whitespace trailing a bot prefix or a directive (requiring an argument) will be trimmed.
+   * Example: `"googlebot : …"` and `"unavailable_after : …"` will parse the same as `"googlebot: …"` and `"unavailable_after: …"`. Leading whitespace is always trimmed.
+   * @default false
+   */
+  trimSpecialTrailingSpace?: boolean;
+}
+
+/** Matches a numeric directive argument. */
+const NUMERIC_ARGUMENT = /^-?\d+$/;
 
 class ErrorWithIndex extends Error {
   #index: number;
@@ -118,7 +156,7 @@ class ErrorWithIndex extends Error {
 }
 
 /**
- * An error produced when an argument (for a directive known to accept one) was found but not valid.
+ * An error produced when an argument (for a directive requiring one) was found but not valid.
  */
 export class InvalidDirectiveArgumentError extends Error {
   constructor(directive: RobotDirective, argumentRaw: string) {
@@ -138,7 +176,7 @@ export class MissingDirectiveError extends ErrorWithIndex {
 }
 
 /**
- * An error produced when an argument (for a directive known to accept one) was expected but not found.
+ * An error produced when an argument (for a directive requiring one) was not found.
  */
 export class MissingDirectiveArgumentError extends Error {
   constructor(directive: RobotDirective) {
@@ -152,7 +190,7 @@ export class MissingDirectiveArgumentError extends Error {
  */
 export class UnexpectedDirectiveArgumentError extends Error {
   constructor(directive: RobotDirective) {
-    super(`"${directive}" directive does not accept an argument, but was given one`);
+    super(`"${directive}" directive does not accept an argument, but was provided one`);
     this.name = 'UnexpectedDirectiveArgumentError';
   }
 }
@@ -219,7 +257,8 @@ const createRule = ({
 });
 
 /**
- * Create a new rule by parsing a directive's raw argument.
+ * Create a new rule by parsing a directive's raw argument, recording an error
+ * if necessary.
  */
 const createRuleWithArgument = ({
   argumentIndexEnd,
@@ -299,7 +338,8 @@ const createRuleWithArgument = ({
 };
 
 /**
- * Create a new rule by parsing a raw directive that does not accept an argument.
+ * Create a new rule by parsing a raw directive without an argument, recording
+ * an error if necessary.
  */
 const createRuleWithoutArgument = ({
   bot,
@@ -337,347 +377,292 @@ const createRuleWithoutArgument = ({
   });
 };
 
+/**
+ * Find the next segment's boundaries and delimiter.
+ */
+const scanSegment = (input: string, indexStart = 0): Segment => {
+  for (let indexEnd = indexStart; indexEnd < input.length; indexEnd++) {
+    const char = input[indexEnd];
+    if (char === COLON || char === COMMA) {
+      return {
+        delimiter: char,
+        indexEnd,
+        indexStart,
+      };
+    }
+  }
+  return {
+    delimiter: undefined,
+    indexEnd: input.length,
+    indexStart,
+  };
+};
+
 class SplitRules {
   readonly input: string;
   readonly result: RobotRule[] = [];
   readonly trimSpecialTrailingSpace: boolean;
 
-  /** The current normalized bot prefix. */
-  bot: RobotRule[RobotRuleKey.BOT];
+  /** The bot prefix currently retained, if any, as {@link segment} advances. */
+  currentBot: Pick<
+    RobotRule,
+    | RobotRuleKey.BOT
+    | RobotRuleKey.BOT_INDEX_END
+    | RobotRuleKey.BOT_INDEX_START
+    | RobotRuleKey.BOT_RAW
+  > = {
+    bot: undefined,
+    botIndexEnd: undefined,
+    botIndexStart: undefined,
+    botRaw: undefined,
+  };
 
-  /** The exclusive index where {@link botRaw} ends within {@link input}. */
-  botIndexEnd: RobotRule[RobotRuleKey.BOT_INDEX_END];
+  /** Whether a directive rule was added for {@link currentBot} (defined or not). */
+  currentBotHasDirectiveRule = false;
 
-  /** The inclusive index where {@link botRaw} starts within {@link input}. */
-  botIndexStart: RobotRule[RobotRuleKey.BOT_INDEX_START];
+  /** The delimiter preceding {@link segment}, if any. */
+  previousSegmentDelimiter: Delimiter | undefined;
 
-  /** The current unnormalized bot prefix. */
-  botRaw: RobotRule[RobotRuleKey.BOT_RAW];
+  /** The current span of characters within {@link input}. */
+  segment: Segment;
 
-  /** The current character within {@link input}. */
-  char = '';
+  /** Whether {@link segment} has passed through a parsing phase. */
+  segmentHandled = false;
 
-  /** The inclusive index of {@link char} within {@link input}. */
-  charIndex = 0;
-
-  /** The current resolved (normalized) known directive. */
-  directive: RobotRule[RobotRuleKey.DIRECTIVE];
-
-  /** The exclusive index where {@link directiveRaw} ends within {@link input}. */
-  directiveIndexEnd: RobotRule[RobotRuleKey.DIRECTIVE_INDEX_END];
-
-  /** The inclusive index where {@link directiveRaw} starts within {@link input}. */
-  directiveIndexStart: RobotRule[RobotRuleKey.DIRECTIVE_INDEX_START];
-
-  /** The current unnormalized directive. */
-  directiveRaw: RobotRule[RobotRuleKey.DIRECTIVE_RAW];
-
-  /** Whether a directive rule was added within the current {@link bot} scope (defined or not). */
-  hasAddedDirectiveRulePerBot = false;
-
-  /** Whether a directive rule was added while processing the current {@link char}. */
-  hasAddedDirectiveRulePerChar = false;
-
-  /** Whether {@link charIndex} is for the last character. */
-  isLastChar = false;
-
-  /** The current segment of characters within {@link input}, excluding leading whitespace. */
-  segment: string | undefined;
-
-  /** The inclusive index where {@link segment} starts within {@link input}. */
-  segmentIndexStart: number | undefined;
+  /** The current parsing phase and its associated data. */
+  state:
+    | {
+        /**
+         * The inclusive index where the argument starts within {@link input}, excluding
+         * leading whitespace; `undefined` until the first non-whitespace character has
+         * been located.
+         */
+        indexStart: number | undefined;
+        phase: ParsingPhase.ARGUMENT;
+        /** The directive whose argument is being parsed. */
+        token: SetNonNullable<
+          Pick<
+            RobotRule,
+            | RobotRuleKey.DIRECTIVE
+            | RobotRuleKey.DIRECTIVE_INDEX_END
+            | RobotRuleKey.DIRECTIVE_INDEX_START
+            | RobotRuleKey.DIRECTIVE_RAW
+          >
+        >;
+      }
+    | {
+        phase: ParsingPhase.DIRECTIVE;
+      } = {
+    phase: ParsingPhase.DIRECTIVE,
+  };
 
   /**
-   * Add a rule containing {@link MissingDirectiveError} then update state accordingly.
+   * Add a rule containing {@link MissingDirectiveError}, then update state accordingly.
    */
-  addMissingDirectiveRule(index = this.segmentIndexStart ?? this.charIndex) {
+  addMissingDirectiveRule(index: number) {
     this.result.push(
       createRule({
-        bot: this.bot,
-        botIndexEnd: this.botIndexEnd,
-        botIndexStart: this.botIndexStart,
-        botRaw: this.botRaw,
+        ...this.currentBot,
         error: new MissingDirectiveError(index),
       })
     );
-    this.resetSegmentState();
-    this.setAddedDirectiveState();
+    this.currentBotHasDirectiveRule = true;
   }
 
   /**
-   * Add a rule containing {@link UnexpectedTokenError} then update state accordingly.
-   */
-  addUnexpectedTokenRule() {
-    this.result.push(
-      createRule({
-        bot: this.bot,
-        botIndexEnd: this.botIndexEnd,
-        botIndexStart: this.botIndexStart,
-        botRaw: this.botRaw,
-        error: new UnexpectedTokenError(this.char, this.charIndex),
-      })
-    );
-    this.resetSegmentState();
-  }
-
-  /**
-   * Determine whether {@link char} is a comma within a date argument (for {@link RobotDirective.UNAVAILABLE_AFTER}) because
-   * a date prefix may parse successfully without a year, so inspect text after the comma to determine whether the date continues.
+   * Determine whether the segment's delimiter is a comma within a date argument,
+   * because a date prefix (such as "January 1") may parse successfully without a year.
    */
   isDateArgumentComma() {
     if (
-      this.char !== COMMA ||
-      this.directive !== RobotDirective.UNAVAILABLE_AFTER ||
-      this.segmentIndexStart === undefined // No argument started; comma terminates a bare directive or immediately follows its colon
+      this.state.phase !== ParsingPhase.ARGUMENT ||
+      this.segment.delimiter !== COMMA ||
+      this.state.token.directive !== RobotDirective.UNAVAILABLE_AFTER ||
+      this.state.indexStart === undefined // No argument has started, so the comma ends the rule
     ) {
       return false;
     }
-    const nextCommaIndex = this.input.indexOf(COMMA, this.charIndex + 1); // +1 for after comma
+
+    const nextCommaIndex = this.input.indexOf(COMMA, this.segment.indexEnd + 1);
     const argumentIndexEnd = nextCommaIndex === -1 ? this.input.length : nextCommaIndex;
-    if (!this.input.slice(this.charIndex + 1, argumentIndexEnd).trim()) {
-      return false; // Empty segments remain rule boundaries even if Date.parse accepts their commas
+
+    if (!this.input.slice(this.segment.indexEnd + 1, argumentIndexEnd).trim()) {
+      return false; // Empty segments remain rule boundaries even if `Date.parse` accepts their commas
     }
+
     return !Number.isNaN(
-      Date.parse(
-        // Include the current comma and following segment, up to the next comma or end of input
-        this.input.slice(this.segmentIndexStart, argumentIndexEnd).trim()
-      )
+      Date.parse(this.input.slice(this.state.indexStart, argumentIndexEnd).trimEnd())
     );
   }
 
   /**
-   * Add a directive rule at a rule boundary, then update state accordingly.
+   * Parse an argument when in the argument parsing phase, then update state
+   * accordingly.
    */
-  maybeAddDirectiveRule() {
-    // If no rule boundary has been reached
-    if (!this.isLastChar && (this.char !== COMMA || this.isDateArgumentComma())) {
+  maybeParseArgument() {
+    if (this.segmentHandled || this.state.phase !== ParsingPhase.ARGUMENT) {
       return;
     }
-    const trimmedSegment = this.segment?.trimEnd();
-    if (this.directive) {
-      if (KNOWN_DIRECTIVES_WITH_ARGUMENT.has(this.directive)) {
-        const argumentRaw = trimmedSegment || undefined;
-        const argumentIndexStart = argumentRaw ? this.segmentIndexStart : undefined;
-        const argumentIndexEnd = argumentRaw
-          ? argumentIndexStart! + trimmedSegment!.length
-          : undefined;
+    this.segmentHandled = true;
+
+    // If argument start has not been located
+    if (this.state.indexStart === undefined) {
+      const leadingTrimmed = this.input
+        .slice(this.segment.indexStart, this.segment.indexEnd)
+        .trimStart();
+      if (leadingTrimmed) {
+        // Argument starts at segment's first non-whitespace character
+        this.state.indexStart = this.segment.indexEnd - leadingTrimmed.length;
+      } else if (this.segment.delimiter === COLON) {
+        // Argument starts at the colon
+        this.state.indexStart = this.segment.indexEnd;
+      }
+    }
+
+    // If argument scan not yet complete
+    if (this.segment.delimiter === COLON || this.isDateArgumentComma()) {
+      return;
+    }
+
+    const argumentRaw =
+      this.state.indexStart === undefined
+        ? undefined
+        : this.input.slice(this.state.indexStart, this.segment.indexEnd).trimEnd();
+
+    const rule = {
+      ...this.currentBot,
+      ...this.state.token,
+      argumentIndexEnd: argumentRaw ? this.state.indexStart! + argumentRaw.length : undefined,
+      argumentIndexStart: this.state.indexStart,
+      argumentRaw,
+    };
+
+    this.result.push(
+      KNOWN_DIRECTIVES_WITH_ARGUMENT.has(this.state.token.directive)
+        ? createRuleWithArgument(rule)
+        : // Directive does not accept an argument
+          createRule({
+            ...rule,
+            error: new UnexpectedDirectiveArgumentError(this.state.token.directive),
+          })
+    );
+
+    this.currentBotHasDirectiveRule = true;
+    this.state = { phase: ParsingPhase.DIRECTIVE }; // Switch to directive phase for next segment
+  }
+
+  /**
+   * Parse a directive or bot prefix when in the directive parsing phase, then
+   * update state accordingly.
+   */
+  maybeParseDirective() {
+    if (this.segmentHandled || this.state.phase !== ParsingPhase.DIRECTIVE) {
+      return;
+    }
+    this.segmentHandled = true;
+
+    const leadingTrimmed = this.input
+      .slice(this.segment.indexStart, this.segment.indexEnd)
+      .trimStart();
+
+    const trimmed = leadingTrimmed.trimEnd();
+
+    // If empty segment (excluding whitespace)
+    if (!trimmed) {
+      // If empty segment is followed by a colon
+      if (this.segment.delimiter === COLON) {
+        // If empty segment is preceded by a comma
+        if (this.previousSegmentDelimiter === COMMA) {
+          this.addMissingDirectiveRule(this.segment.indexEnd);
+        }
         this.result.push(
-          createRuleWithArgument({
-            argumentIndexEnd,
-            argumentIndexStart,
-            argumentRaw,
-            bot: this.bot,
-            botIndexEnd: this.botIndexEnd,
-            botIndexStart: this.botIndexStart,
-            botRaw: this.botRaw,
-            directive: this.directive,
-            directiveIndexEnd: this.directiveIndexEnd!,
-            directiveIndexStart: this.directiveIndexStart!,
-            directiveRaw: this.directiveRaw!,
+          createRule({
+            ...this.currentBot,
+            error: new UnexpectedTokenError(COLON, this.segment.indexEnd),
           })
         );
-        this.resetDirectiveState();
-        this.resetSegmentState();
-        this.setAddedDirectiveState();
+      } else {
+        this.addMissingDirectiveRule(this.segment.indexEnd);
       }
-    } else if (trimmedSegment) {
-      const directiveIndexStart = this.segmentIndexStart!;
-      const directiveIndexEnd = directiveIndexStart + trimmedSegment.length;
+      return; // Nothing left to parse
+    }
+
+    const raw =
+      this.trimSpecialTrailingSpace || // All whitespace is insignificant
+      this.segment.delimiter !== COLON || // Trailing whitespace is insignificant when no colon follows
+      KNOWN_DIRECTIVES_WITHOUT_ARGUMENT.has(trimmed.toLowerCase()) // All whitespace is insignificant because there's no argument expected
+        ? trimmed
+        : leadingTrimmed;
+
+    const normalized = raw.toLowerCase();
+    const indexStart = this.segment.indexEnd - leadingTrimmed.length;
+    const indexEnd = indexStart + raw.length;
+
+    // If unknown name is followed by a colon
+    if (this.segment.delimiter === COLON && !KNOWN_DIRECTIVES.has(normalized)) {
+      // If current bot is defined but has no directive rule
+      if (this.currentBot.bot && !this.currentBotHasDirectiveRule) {
+        this.addMissingDirectiveRule(indexStart);
+      }
+      // Replace current bot
+      this.currentBot = {
+        bot: normalized,
+        botIndexEnd: indexEnd,
+        botIndexStart: indexStart,
+        botRaw: raw,
+      };
+      this.currentBotHasDirectiveRule = false;
+      return; // Bot has been parsed; onto next segment
+    }
+
+    const rule = {
+      directiveIndexEnd: indexEnd,
+      directiveIndexStart: indexStart,
+      directiveRaw: raw,
+    };
+
+    // If known directive is followed by a colon
+    if (this.segment.delimiter === COLON && KNOWN_DIRECTIVES.has(normalized)) {
+      // Switch to argument phase for next segment
+      this.state = {
+        indexStart: undefined, // Set when argument content is located, likely in next segment
+        phase: ParsingPhase.ARGUMENT,
+        token: { ...rule, directive: normalized },
+      };
+    } else if (KNOWN_DIRECTIVES_WITH_ARGUMENT.has(normalized)) {
+      // No following colon for a directive that requires an argument
       this.result.push(
-        createRuleWithoutArgument({
-          bot: this.bot,
-          botIndexEnd: this.botIndexEnd,
-          botIndexStart: this.botIndexStart,
-          botRaw: this.botRaw,
-          directiveIndexEnd,
-          directiveIndexStart,
-          directiveRaw: trimmedSegment,
+        createRuleWithArgument({
+          ...this.currentBot,
+          ...rule,
+          argumentIndexEnd: undefined,
+          argumentIndexStart: undefined,
+          argumentRaw: undefined,
+          directive: normalized,
         })
       );
-      this.resetSegmentState();
-      this.setAddedDirectiveState();
-    }
-  }
-
-  /**
-   * Add rules containing {@link MissingDirectiveError} at rule boundaries, then update state accordingly.
-   */
-  maybeAddMissingDirectiveRule() {
-    // If the current directive position remains open
-    if (!this.isLastChar && this.char !== COMMA) {
-      return;
-    }
-    // If a comma or end of input exposes an empty directive
-    if (!this.directive && !this.hasAddedDirectiveRulePerChar) {
-      this.addMissingDirectiveRule(
-        this.isLastChar && this.char !== COMMA
-          ? this.charIndex + 1 // +1 to be after the trailing colon or whitespace
-          : undefined
-      );
-    }
-    // If a final comma creates an empty trailing directive
-    if (this.isLastChar && this.char === COMMA) {
-      this.addMissingDirectiveRule(this.charIndex + 1); // +1 to be after the trailing comma
-    }
-  }
-
-  /**
-   * Add a rule containing {@link UnexpectedDirectiveArgumentError} when a no-argument directive is parsed with an argument, then update state accordingly.
-   */
-  maybeAddUnexpectedDirectiveArgumentRule() {
-    // If an unexpected argument cannot be confirmed
-    if (
-      (!this.isLastChar && this.char !== COMMA) || // Argument might be incomplete
-      !this.directive || // No directive is pending
-      !KNOWN_DIRECTIVES_WITHOUT_ARGUMENT.has(this.directive) // Directive accepts arguments
-    ) {
-      return;
-    }
-    const argumentRaw = this.segment?.trimEnd() || undefined;
-    const argumentIndexStart = argumentRaw ? this.segmentIndexStart : undefined;
-    const argumentIndexEnd = argumentRaw ? argumentIndexStart! + argumentRaw.length : undefined;
-    this.result.push(
-      createRule({
-        argumentIndexEnd,
-        argumentIndexStart,
-        argumentRaw,
-        bot: this.bot,
-        botIndexEnd: this.botIndexEnd,
-        botIndexStart: this.botIndexStart,
-        botRaw: this.botRaw,
-        directive: this.directive,
-        directiveIndexEnd: this.directiveIndexEnd,
-        directiveIndexStart: this.directiveIndexStart,
-        directiveRaw: this.directiveRaw,
-        error: new UnexpectedDirectiveArgumentError(this.directive),
-      })
-    );
-    this.resetDirectiveState();
-    this.resetSegmentState();
-    this.setAddedDirectiveState();
-  }
-
-  /**
-   * Set state to a bot or directive if {@link segment} is determined to be such.
-   */
-  maybeSetBotOrDirectiveState() {
-    if (this.directive) {
-      return; // State is already set to directive
-    }
-    if (!this.isLastChar && this.char !== COLON && this.char !== COMMA) {
-      return; // Current character cannot terminate a bot or directive segment
-    }
-    const trimmed = this.segment?.trimEnd();
-    if (!trimmed) {
-      if (this.char !== COLON) {
-        return; // Empty segment is handled as a missing directive later
-      }
-      const previousNonWhitespaceCharIsComma =
-        this.input.slice(0, this.charIndex).trimEnd().at(-1) === COMMA;
-      if (previousNonWhitespaceCharIsComma) {
-        this.addMissingDirectiveRule(); // Comma started an empty directive that the colon terminates
-      }
-      this.addUnexpectedTokenRule(); // Colon has nothing to terminate
-      if (this.isLastChar && previousNonWhitespaceCharIsComma) {
-        this.addMissingDirectiveRule(this.charIndex + 1); // Colon started an empty trailing directive
-      }
-      return; // Empty segment has no bot or directive state to set
-    }
-    /* v8 ignore next -- it's only for TypeScript */
-    if (!this.segment || this.segmentIndexStart === undefined) {
-      return;
-    }
-    const raw =
-      this.trimSpecialTrailingSpace ||
-      this.char !== COLON ||
-      KNOWN_DIRECTIVES_WITHOUT_ARGUMENT.has(trimmed.toLowerCase())
-        ? trimmed
-        : this.segment;
-    const normalized = raw.toLowerCase();
-    if (this.char !== COLON && !KNOWN_DIRECTIVES_WITH_ARGUMENT.has(normalized)) {
-      return; // Rule boundary did not expose a bare directive that requires an argument
-    }
-    const indexStart = this.segmentIndexStart;
-    const indexEnd = indexStart + raw.length;
-    if (KNOWN_DIRECTIVES.has(normalized)) {
-      this.directive = normalized;
-      this.directiveIndexEnd = indexEnd;
-      this.directiveIndexStart = indexStart;
-      this.directiveRaw = raw;
+      this.currentBotHasDirectiveRule = true;
     } else {
-      // If a new bot exposes an unfinished previous bot scope
-      if (this.bot && !this.hasAddedDirectiveRulePerBot) {
-        this.addMissingDirectiveRule();
-      }
-      this.bot = normalized;
-      this.botIndexEnd = indexEnd;
-      this.botIndexStart = indexStart;
-      this.botRaw = raw;
-      this.resetAddedDirectiveState();
+      // Directive accepts no argument or is unknown
+      this.result.push(createRuleWithoutArgument({ ...this.currentBot, ...rule }));
+      this.currentBotHasDirectiveRule = true;
     }
-    this.resetSegmentState();
-  }
-
-  /**
-   * Set state variables related to {@link segment} while it remains incomplete.
-   */
-  maybeSetSegmentState() {
-    if (
-      (this.char === COMMA && !this.isDateArgumentComma()) || // Already complete because commas terminate directives
-      (this.char === COLON && !this.directive) || // Already complete because colons not within an argument terminate directives
-      (this.segmentIndexStart === undefined && !this.char.trim()) // Leading whitespace does not start a segment
-    ) {
-      return;
-    }
-    this.segment = `${this.segment ?? ''}${this.char}`;
-    this.segmentIndexStart ??= this.charIndex;
-  }
-
-  /**
-   * Reset state variables related to {@link bot} and {@link char} so that parsing is ready for the next.
-   */
-  resetAddedDirectiveState() {
-    this.hasAddedDirectiveRulePerBot = this.hasAddedDirectiveRulePerChar = false;
-  }
-
-  /**
-   * Reset state variables related to {@link directive} so that parsing is ready for the next.
-   */
-  resetDirectiveState() {
-    this.directive =
-      this.directiveIndexEnd =
-      this.directiveIndexStart =
-      this.directiveRaw =
-        undefined;
-  }
-
-  /**
-   * Reset state variables related to {@link segment} so that parsing is ready for the next.
-   */
-  resetSegmentState() {
-    this.segment = this.segmentIndexStart = undefined;
-  }
-
-  /**
-   * Set state variables related to {@link bot} and {@link char} to indicate that a directive rule has been added.
-   */
-  setAddedDirectiveState() {
-    this.hasAddedDirectiveRulePerBot = this.hasAddedDirectiveRulePerChar = true;
   }
 
   constructor(input: string, trimSpecialTrailingSpace: boolean) {
     this.input = input;
+    this.segment = scanSegment(input);
     this.trimSpecialTrailingSpace = trimSpecialTrailingSpace;
-    while (this.charIndex < this.input.length) {
-      this.char = this.input[this.charIndex];
-      this.hasAddedDirectiveRulePerChar = false;
-      this.isLastChar = this.charIndex === this.input.length - 1;
-      this.maybeSetSegmentState();
-      this.maybeSetBotOrDirectiveState();
-      this.maybeAddDirectiveRule();
-      this.maybeAddUnexpectedDirectiveArgumentRule();
-      this.maybeAddMissingDirectiveRule();
-      this.charIndex++;
+    // Also runs on final empty span so trailing delimiters can expose errors
+    while (true) {
+      this.segmentHandled = false;
+      this.maybeParseArgument();
+      this.maybeParseDirective();
+      if (this.segment.delimiter === undefined) {
+        break;
+      }
+      this.previousSegmentDelimiter = this.segment.delimiter;
+      this.segment = scanSegment(input, this.segment.indexEnd + 1);
     }
   }
 }
@@ -687,9 +672,6 @@ class SplitRules {
  *
  * Note: an unknown directive with an argument (`"unknown_directive: some value"`) will be stored
  * in {@link RobotRule.bot | `bot`}/{@link RobotRule.botRaw | `botRaw`} instead of {@link RobotRule.directiveRaw | `directiveRaw`}.
- *
- * @param trimSpecialTrailingSpace When `true`, any whitespace trailing a bot prefix or a directive (accepting an argument) will be trimmed.
- * Example: `"googlebot : …"` and `"unavailable_after : …"` will parse the same as `"googlebot: …"` and `"unavailable_after: …"`. Leading whitespace is always trimmed.
  *
  * @example
  * splitRules('nofollow,noindex');
@@ -701,5 +683,12 @@ class SplitRules {
  * splitRules('unknown_directive: some value');
  * //-> [{ bot: 'unknown_directive', directiveRaw: 'some value', … }]
  */
-export default (rules: string, trimSpecialTrailingSpace = false) =>
-  !rules.trim() ? [] : new SplitRules(rules, trimSpecialTrailingSpace).result;
+export default (
+  rules: string,
+  { maxInputLength = 1024, trimSpecialTrailingSpace = false }: Readonly<SplitRulesOptions> = {}
+) =>
+  rules.length > maxInputLength
+    ? [createRule({ error: new RangeError(`Rules exceed maximum ${maxInputLength} characters`) })]
+    : !rules.trim()
+      ? []
+      : new SplitRules(rules, trimSpecialTrailingSpace).result;

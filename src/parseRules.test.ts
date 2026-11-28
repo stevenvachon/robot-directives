@@ -1,25 +1,27 @@
-import { beforeAll, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   COMMA,
   COLON,
   KNOWN_DIRECTIVES_WITH_ARGUMENT,
   KNOWN_DIRECTIVES_WITHOUT_ARGUMENT,
+  KnownBotName,
   MAX_IMAGE_PREVIEW_VALUES,
   MaxImagePreview,
   RobotDirective,
+  MaxSnippet,
 } from './constants.ts';
-import splitRules, {
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import parseRules, {
   InvalidDirectiveArgumentError,
   MissingDirectiveError,
   MissingDirectiveArgumentError,
+  UnexpectedBotError,
   UnexpectedDirectiveArgumentError,
   UnexpectedTokenError,
   UnknownDirectiveError,
-} from './splitRules.ts';
+} from './parseRules.ts';
 
 const Fixture = {
   ANY_STRING: 'some value',
-  BING_BOT: 'bingbot',
   DATE: '2001-01-01T00:00:00Z', // ISO 8601
   /** Valid fixtures for all directives that accept an argument. */
   get DIRECTIVES_WITH_ARGUMENTS() {
@@ -34,11 +36,13 @@ const Fixture = {
             }));
           case RobotDirective.MAX_SNIPPET:
           case RobotDirective.MAX_VIDEO_PREVIEW:
-            return [-1, 0, Number.MAX_SAFE_INTEGER].map(argument => ({
-              argument,
-              argumentRaw: `${argument}`,
-              directive,
-            }));
+            return [MaxSnippet.UNLIMITED, MaxSnippet.NONE, Number.MAX_SAFE_INTEGER].map(
+              argument => ({
+                argument,
+                argumentRaw: `${argument}`,
+                directive,
+              })
+            );
           case RobotDirective.UNAVAILABLE_AFTER:
             return [
               Fixture.DATE,
@@ -65,7 +69,6 @@ const Fixture = {
     );
   },
   EMPTY_STRING: '',
-  GOOGLE_BOT: 'googlebot',
   get PARSED_DATE() {
     return Date.parse(Fixture.DATE);
   },
@@ -74,7 +77,7 @@ const Fixture = {
   UNKNOWN_UPPER: 'UNKNOWN',
   /** All whitespace fixtures. */
   get WHITESPACES() {
-    return [Fixture.EMPTY_STRING, Fixture.THREE_SPACES, '\t'] as const;
+    return [Fixture.EMPTY_STRING, Fixture.THREE_SPACES, '\t', '\n'] as const;
   },
 } as const;
 
@@ -84,23 +87,23 @@ const Fixture = {
 const appendColon = (bot: string | undefined) => (bot ? `${bot}:` : '');
 
 /**
- * Creates an expectation for `splitRules`.
+ * Creates an expectation for `parseRules`.
  */
-const expectSplitRules = (...params: Parameters<typeof splitRules>) =>
-  expect(splitRules(...params), `Unexpected result for ${JSON.stringify(params[0])}`);
+const expectParseRules = (...params: Parameters<typeof parseRules>) =>
+  expect(parseRules(...params), `Unexpected result for ${JSON.stringify(params[0])}`);
 
 /**
- * Performs the specified action for each (select) bot fixture.
+ * Performs the specified action for each bot fixture.
  */
 const forEachBotFixture = (
   callback: (fixture: {
-    bot: typeof Fixture.GOOGLE_BOT | undefined;
+    bot: KnownBotName | undefined;
     botAndColonIndexEnd: number;
     botIndexStart: number | undefined;
     botIndexEnd: number | undefined;
   }) => void
 ) =>
-  [undefined, Fixture.GOOGLE_BOT].forEach(bot => {
+  [undefined, ...Object.values(KnownBotName)].forEach(bot => {
     const botIndexEnd = bot?.length;
     const botIndexStart = bot ? 0 : undefined;
     const botAndColonIndexEnd = botIndexEnd === undefined ? 0 : botIndexEnd + 1; // +1 for colon
@@ -116,19 +119,22 @@ export class MissingArgumentFixtures extends Error {
   }
 }
 
-beforeAll(() => vi.stubEnv('TZ', 'UTC'));
-
 it('has exports', () => {
-  expectTypeOf<import('./splitRules.ts').RobotRule>().toBeObject();
-  return expect(import('./splitRules.ts')).resolves.toMatchObject({
-    default: splitRules,
+  expectTypeOf<import('./parseRules.ts').RobotRule>().toBeObject();
+  expectTypeOf<import('./parseRules.ts').ParseRulesOptions>().toBeObject();
+  return expect(import('./parseRules.ts')).resolves.toMatchObject({
+    default: parseRules,
     InvalidDirectiveArgumentError,
+    KnownBotName,
     MaxImagePreview,
+    MaxSnippet,
+    MaxVideoPreview: expect.any(Object),
     MissingDirectiveArgumentError,
     MissingDirectiveError,
     RobotDirective,
     RobotDirectiveAffirmation: expect.any(Object),
     RobotDirectiveNegation: expect.any(Object),
+    UnexpectedBotError,
     UnexpectedDirectiveArgumentError,
     UnexpectedTokenError,
     UnknownDirectiveError,
@@ -141,7 +147,7 @@ describe('known directives without an argument', () => {
       const directives = [...KNOWN_DIRECTIVES_WITHOUT_ARGUMENT];
       const rules = `${appendColon(bot)}${directives.join(COMMA)}`;
       let nextDirectiveIndexStart = botAndColonIndexEnd;
-      expectSplitRules(rules).toEqual(
+      expectParseRules(rules).toEqual(
         directives.map(directive => {
           const directiveIndexStart = nextDirectiveIndexStart;
           const directiveIndexEnd = directiveIndexStart + directive.length;
@@ -163,7 +169,7 @@ describe('known directives without an argument', () => {
 
   it('lowercases', () => {
     const directives = [...KNOWN_DIRECTIVES_WITHOUT_ARGUMENT];
-    expectSplitRules(directives.join(COMMA).toUpperCase()).toEqual(
+    expectParseRules(directives.join(COMMA).toUpperCase()).toEqual(
       directives.map(directive => ({
         directive,
         directiveIndexEnd: expect.any(Number),
@@ -174,30 +180,31 @@ describe('known directives without an argument', () => {
   });
 
   it('trims leading and trailing whitespace', () =>
-    forEachBotFixture(({ bot, botAndColonIndexEnd, botIndexStart, botIndexEnd }) => {
-      const whitespace = Fixture.THREE_SPACES;
-      const directives = [...KNOWN_DIRECTIVES_WITHOUT_ARGUMENT];
-      const rules = `${appendColon(bot)}${whitespace}${directives.join(`${whitespace}${COMMA}${whitespace}`)}${whitespace}`;
-      let nextDirectiveIndexStart = botAndColonIndexEnd + whitespace.length;
-      expectSplitRules(rules).toEqual(
-        directives.map(directive => {
-          const directiveIndexStart = nextDirectiveIndexStart;
-          const directiveIndexEnd = directiveIndexStart + directive.length;
-          nextDirectiveIndexStart = directiveIndexEnd + whitespace.length + 1 + whitespace.length; // +1 for comma
-          expect(rules.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
-          return {
-            bot,
-            botIndexEnd,
-            botIndexStart,
-            botRaw: bot,
-            directive,
-            directiveIndexEnd,
-            directiveIndexStart,
-            directiveRaw: directive,
-          };
-        })
-      );
-    }));
+    forEachBotFixture(({ bot, botAndColonIndexEnd, botIndexStart, botIndexEnd }) =>
+      Fixture.WHITESPACES.forEach(whitespace => {
+        const directives = [...KNOWN_DIRECTIVES_WITHOUT_ARGUMENT];
+        const rules = `${appendColon(bot)}${whitespace}${directives.join(`${whitespace}${COMMA}${whitespace}`)}${whitespace}`;
+        let nextDirectiveIndexStart = botAndColonIndexEnd + whitespace.length;
+        expectParseRules(rules).toEqual(
+          directives.map(directive => {
+            const directiveIndexStart = nextDirectiveIndexStart;
+            const directiveIndexEnd = directiveIndexStart + directive.length;
+            nextDirectiveIndexStart = directiveIndexEnd + whitespace.length + 1 + whitespace.length; // +1 for comma
+            expect(rules.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
+            return {
+              bot,
+              botIndexEnd,
+              botIndexStart,
+              botRaw: bot,
+              directive,
+              directiveIndexEnd,
+              directiveIndexStart,
+              directiveRaw: directive,
+            };
+          })
+        );
+      })
+    ));
 });
 
 describe('known directives with an argument', () => {
@@ -208,45 +215,47 @@ describe('known directives with an argument', () => {
     },
     {
       name: 'lowercases both',
-      uppercase: true,
+      upperCased: true,
     },
     {
       name: 'trims leading whitespace from both and trailing whitespace from the argument',
-      whitespace: Fixture.THREE_SPACES,
+      whitespaces: true,
     },
-  ].forEach(({ name, uppercase, whitespace = Fixture.EMPTY_STRING }) =>
+  ].forEach(({ name, upperCased, whitespaces }) =>
     it(name, () =>
       forEachBotFixture(({ bot, botAndColonIndexEnd, botIndexStart, botIndexEnd }) =>
-        Fixture.DIRECTIVES_WITH_ARGUMENTS.forEach(({ argument, argumentRaw, directive }) => {
-          let directiveRaw: string = directive;
-          if (uppercase) {
-            argumentRaw = argumentRaw.toUpperCase();
-            directiveRaw = directive.toUpperCase();
-          }
-          const directiveIndexStart = botAndColonIndexEnd + whitespace.length;
-          const directiveIndexEnd = directiveIndexStart + directiveRaw.length;
-          const argumentIndexStart = directiveIndexEnd + whitespace.length + 1; // +1 for the colon
-          const argumentIndexEnd = argumentIndexStart + argumentRaw.length;
-          const rules = `${appendColon(bot)}${whitespace}${directiveRaw}:${whitespace}${argumentRaw}${whitespace}`;
-          expect(rules.slice(directiveIndexStart, directiveIndexEnd)).toBe(directiveRaw);
-          expect(rules.slice(argumentIndexStart, argumentIndexEnd)).toBe(argumentRaw);
-          expectSplitRules(rules).toEqual([
-            {
-              argument,
-              argumentIndexEnd,
-              argumentIndexStart,
-              argumentRaw,
-              bot,
-              botIndexEnd,
-              botIndexStart,
-              botRaw: bot,
-              directive,
-              directiveIndexEnd,
-              directiveIndexStart,
-              directiveRaw,
-            },
-          ]);
-        })
+        Fixture.DIRECTIVES_WITH_ARGUMENTS.forEach(({ argument, argumentRaw, directive }) =>
+          (whitespaces ? Fixture.WHITESPACES : [Fixture.EMPTY_STRING]).forEach(whitespace => {
+            let directiveRaw: string = directive;
+            if (upperCased) {
+              argumentRaw = argumentRaw.toUpperCase();
+              directiveRaw = directive.toUpperCase();
+            }
+            const directiveIndexStart = botAndColonIndexEnd + whitespace.length;
+            const directiveIndexEnd = directiveIndexStart + directiveRaw.length;
+            const argumentIndexStart = directiveIndexEnd + whitespace.length + 1; // +1 for the colon
+            const argumentIndexEnd = argumentIndexStart + argumentRaw.length;
+            const rules = `${appendColon(bot)}${whitespace}${directiveRaw}:${whitespace}${argumentRaw}${whitespace}`;
+            expect(rules.slice(directiveIndexStart, directiveIndexEnd)).toBe(directiveRaw);
+            expect(rules.slice(argumentIndexStart, argumentIndexEnd)).toBe(argumentRaw);
+            expectParseRules(rules).toEqual([
+              {
+                argument,
+                argumentIndexEnd,
+                argumentIndexStart,
+                argumentRaw,
+                bot,
+                botIndexEnd,
+                botIndexStart,
+                botRaw: bot,
+                directive,
+                directiveIndexEnd,
+                directiveIndexStart,
+                directiveRaw,
+              },
+            ]);
+          })
+        )
       )
     )
   );
@@ -265,7 +274,7 @@ describe('known directives with an argument', () => {
           const directive3 = RobotDirective.NO_FOLLOW;
           const directive3IndexStart = argumentIndexEnd + 1; // +1 for comma
           const directive3IndexEnd = directive3IndexStart + directive3.length;
-          expectSplitRules(
+          expectParseRules(
             `${appendColon(bot)}${directive1},${directive2}:${argumentRaw},${directive3}`
           ).toEqual([
             {
@@ -309,64 +318,52 @@ describe('known directives with an argument', () => {
 });
 
 // Above suites already include bots
-describe('bot prefixes', () => {
-  it('lowercases', () => {
-    const bot = Fixture.GOOGLE_BOT;
-    const botRaw = 'GoogleBot';
-    expectSplitRules(`${botRaw}:${RobotDirective.NO_INDEX},${RobotDirective.NO_FOLLOW}`).toEqual([
-      {
-        bot,
-        botIndexEnd: expect.any(Number),
-        botIndexStart: expect.any(Number),
-        botRaw,
-        directive: RobotDirective.NO_INDEX,
-        directiveIndexEnd: expect.any(Number),
-        directiveIndexStart: expect.any(Number),
-        directiveRaw: RobotDirective.NO_INDEX,
-      },
-      {
-        bot,
-        botIndexEnd: expect.any(Number),
-        botIndexStart: expect.any(Number),
-        botRaw,
-        directive: RobotDirective.NO_FOLLOW,
-        directiveIndexEnd: expect.any(Number),
-        directiveIndexStart: expect.any(Number),
-        directiveRaw: RobotDirective.NO_FOLLOW,
-      },
-    ]);
-  });
-
-  it('trims leading whitespace', () => {
-    const whitespace = Fixture.THREE_SPACES;
-    const bot = Fixture.GOOGLE_BOT;
-    const botIndexStart = whitespace.length;
-    const botIndexEnd = botIndexStart + bot.length;
-    const directive = RobotDirective.NO_INDEX;
-    const directiveIndexStart = botIndexEnd + 1; // +1 for colon
-    const directiveIndexEnd = directiveIndexStart + directive.length;
-    const rules = `${whitespace}${bot}:${directive}`;
-    expect(rules.slice(botIndexStart, botIndexEnd)).toBe(bot);
-    expect(rules.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
-    expectSplitRules(rules).toEqual([
-      {
-        bot,
-        botIndexEnd,
-        botIndexStart,
-        botRaw: bot,
-        directive,
-        directiveIndexEnd,
-        directiveIndexStart,
-        directiveRaw: directive,
-      },
-    ]);
-  });
+describe('bot name prefixes', () => {
+  it('lowercases and trims leading whitespace', () =>
+    Fixture.WHITESPACES.forEach(whitespace => {
+      const bot = KnownBotName.GOOGLE_BOT;
+      const botRaw = 'GoogleBot';
+      const botIndexStart = whitespace.length;
+      const botIndexEnd = botIndexStart + botRaw.length;
+      const directive1 = RobotDirective.NO_INDEX;
+      const directive1IndexStart = botIndexEnd + 1; // +1 for colon
+      const directive1IndexEnd = directive1IndexStart + directive1.length;
+      const directive2 = RobotDirective.NO_FOLLOW;
+      const directive2IndexStart = directive1IndexEnd + 1; // +1 for comma
+      const directive2IndexEnd = directive2IndexStart + directive2.length;
+      const rules = `${whitespace}${botRaw}:${directive1},${directive2}`;
+      expect(rules.slice(botIndexStart, botIndexEnd)).toBe(botRaw);
+      expect(rules.slice(directive1IndexStart, directive1IndexEnd)).toBe(directive1);
+      expect(rules.slice(directive2IndexStart, directive2IndexEnd)).toBe(directive2);
+      expectParseRules(rules).toEqual([
+        {
+          bot,
+          botIndexEnd,
+          botIndexStart,
+          botRaw,
+          directive: directive1,
+          directiveIndexEnd: directive1IndexEnd,
+          directiveIndexStart: directive1IndexStart,
+          directiveRaw: directive1,
+        },
+        {
+          bot,
+          botIndexEnd,
+          botIndexStart,
+          botRaw,
+          directive: directive2,
+          directiveIndexEnd: directive2IndexEnd,
+          directiveIndexStart: directive2IndexStart,
+          directiveRaw: directive2,
+        },
+      ]);
+    }));
 
   it('supports infixed', () => {
     const directive1 = RobotDirective.NO_FOLLOW;
     const directive1IndexStart = 0;
     const directive1IndexEnd = directive1.length;
-    const bot1 = Fixture.GOOGLE_BOT;
+    const bot1 = KnownBotName.GOOGLE_BOT;
     const bot1IndexStart = directive1IndexEnd + 1; // +1 for comma
     const bot1IndexEnd = bot1IndexStart + bot1.length;
     const directive2 = RobotDirective.NO_INDEX;
@@ -375,7 +372,7 @@ describe('bot prefixes', () => {
     const directive3 = RobotDirective.NO_CACHE;
     const directive3IndexStart = directive2IndexEnd + 1; // +1 for comma
     const directive3IndexEnd = directive3IndexStart + directive3.length;
-    const bot2 = Fixture.BING_BOT;
+    const bot2 = KnownBotName.BING_BOT;
     const bot2IndexStart = directive3IndexEnd + 1; // +1 for comma
     const bot2IndexEnd = bot2IndexStart + bot2.length;
     const directive4 = RobotDirective.NO_ARCHIVE;
@@ -388,7 +385,7 @@ describe('bot prefixes', () => {
     expect(rules.slice(directive3IndexStart, directive3IndexEnd)).toBe(directive3);
     expect(rules.slice(bot2IndexStart, bot2IndexEnd)).toBe(bot2);
     expect(rules.slice(directive4IndexStart, directive4IndexEnd)).toBe(directive4);
-    expectSplitRules(rules).toEqual([
+    expectParseRules(rules).toEqual([
       {
         directive: directive1,
         directiveIndexEnd: directive1IndexEnd,
@@ -427,47 +424,323 @@ describe('bot prefixes', () => {
       },
     ]);
   });
+
+  describe('allowed bot name', () => {
+    it('lowercases and trims leading whitespace', () =>
+      Fixture.WHITESPACES.forEach(whitespace => {
+        const bot1 = 'GoogleBot';
+        const bot2 = KnownBotName.GOOGLE_BOT;
+        const bot1IndexStart = whitespace.length;
+        const bot1IndexEnd = bot1IndexStart + bot1.length;
+        const directive1 = RobotDirective.NO_INDEX;
+        const directive1IndexStart = bot1IndexEnd + 1; // +1 for colon
+        const directive1IndexEnd = directive1IndexStart + directive1.length;
+        const bot2IndexStart = directive1IndexEnd + 1; // +1 for comma
+        const bot2IndexEnd = bot2IndexStart + bot2.length;
+        const directive2 = RobotDirective.NO_ARCHIVE;
+        const directive2IndexStart = bot2IndexEnd + 1; // +1 for colon
+        const directive2IndexEnd = directive2IndexStart + directive2.length;
+        const rules = `${whitespace}${bot1}:${directive1},${bot2}:${directive2}`;
+        expect(rules.slice(bot1IndexStart, bot1IndexEnd)).toBe(bot1);
+        expect(rules.slice(bot2IndexStart, bot2IndexEnd)).toBe(bot2);
+        expect(rules.slice(directive1IndexStart, directive1IndexEnd)).toBe(directive1);
+        expect(rules.slice(directive2IndexStart, directive2IndexEnd)).toBe(directive2);
+        expectParseRules(rules, { allowedBot: `${whitespace}${bot2.toUpperCase()}` }).toEqual([
+          {
+            bot: bot2,
+            botIndexEnd: bot1IndexEnd,
+            botIndexStart: bot1IndexStart,
+            botRaw: bot1,
+            directive: directive1,
+            directiveIndexEnd: directive1IndexEnd,
+            directiveIndexStart: directive1IndexStart,
+            directiveRaw: directive1,
+          },
+          {
+            bot: bot2,
+            botIndexEnd: bot2IndexEnd,
+            botIndexStart: bot2IndexStart,
+            botRaw: bot2,
+            directive: directive2,
+            directiveIndexEnd: directive2IndexEnd,
+            directiveIndexStart: directive2IndexStart,
+            directiveRaw: directive2,
+          },
+        ]);
+      }));
+
+    it('treats an empty/whitespace string as undefined', () =>
+      Fixture.WHITESPACES.forEach(whitespace => {
+        const bot1 = KnownBotName.GOOGLE_BOT;
+        const bot2 = KnownBotName.BING_BOT;
+        const directive1 = RobotDirective.NO_INDEX;
+        const directive2 = RobotDirective.NO_ARCHIVE;
+        expectParseRules(`${bot1}:${directive1},${bot2}:${directive2}`, {
+          allowedBot: whitespace,
+        }).toEqual([
+          {
+            bot: bot1,
+            botIndexEnd: expect.any(Number),
+            botIndexStart: expect.any(Number),
+            botRaw: bot1,
+            directive: directive1,
+            directiveIndexEnd: expect.any(Number),
+            directiveIndexStart: expect.any(Number),
+            directiveRaw: directive1,
+          },
+          {
+            bot: bot2,
+            botIndexEnd: expect.any(Number),
+            botIndexStart: expect.any(Number),
+            botRaw: bot2,
+            directive: directive2,
+            directiveIndexEnd: expect.any(Number),
+            directiveIndexStart: expect.any(Number),
+            directiveRaw: directive2,
+          },
+        ]);
+      }));
+
+    it('handles a disallowed bot name via an error', () => {
+      const bot = KnownBotName.GOOGLE_BOT;
+      const botRaw = 'GoogleBot';
+      const botIndexStart = 0;
+      const botIndexEnd = bot.length;
+      const directive1 = RobotDirective.NO_INDEX;
+      const directive1IndexStart = botIndexEnd + 1; // +1 for colon
+      const directive1IndexEnd = directive1IndexStart + directive1.length;
+      const directive2 = RobotDirective.NO_FOLLOW;
+      const directive2IndexStart = directive1IndexEnd + 1; // +1 for comma
+      const directive2IndexEnd = directive2IndexStart + directive2.length;
+      const rules = `${botRaw}:${directive1},${directive2}`;
+      expect(rules.slice(botIndexStart, botIndexEnd)).toBe(botRaw);
+      expect(rules.slice(directive1IndexStart, directive1IndexEnd)).toBe(directive1);
+      expect(rules.slice(directive2IndexStart, directive2IndexEnd)).toBe(directive2);
+      expectParseRules(rules, { allowedBot: KnownBotName.BING_BOT }).toEqual([
+        {
+          bot,
+          botIndexEnd,
+          botIndexStart,
+          botRaw,
+          error: expect.objectContaining({
+            allowedBot: KnownBotName.BING_BOT,
+            bot: botRaw,
+            constructor: UnexpectedBotError,
+            index: botIndexStart,
+          }),
+        },
+        {
+          bot,
+          botIndexEnd,
+          botIndexStart,
+          botRaw,
+          directive: directive1,
+          directiveIndexEnd: directive1IndexEnd,
+          directiveIndexStart: directive1IndexStart,
+          directiveRaw: directive1,
+        },
+        {
+          bot,
+          botIndexEnd,
+          botIndexStart,
+          botRaw,
+          directive: directive2,
+          directiveIndexEnd: directive2IndexEnd,
+          directiveIndexStart: directive2IndexStart,
+          directiveRaw: directive2,
+        },
+      ]);
+    });
+
+    it('handles an infixed disallowed bot name via an error', () => {
+      const directive1 = RobotDirective.NO_FOLLOW;
+      const directive1IndexStart = 0;
+      const directive1IndexEnd = directive1.length;
+      const bot1 = KnownBotName.GOOGLE_BOT;
+      const bot1IndexStart = directive1IndexEnd + 1; // +1 for comma
+      const bot1IndexEnd = bot1IndexStart + bot1.length;
+      const directive2 = RobotDirective.NO_INDEX;
+      const directive2IndexStart = bot1IndexEnd + 1; // +1 for colon
+      const directive2IndexEnd = directive2IndexStart + directive2.length;
+      const directive3 = RobotDirective.NO_CACHE;
+      const directive3IndexStart = directive2IndexEnd + 1; // +1 for comma
+      const directive3IndexEnd = directive3IndexStart + directive3.length;
+      const bot2 = KnownBotName.BING_BOT;
+      const bot2IndexStart = directive3IndexEnd + 1; // +1 for comma
+      const bot2IndexEnd = bot2IndexStart + bot2.length;
+      const directive4 = RobotDirective.NO_ARCHIVE;
+      const directive4IndexStart = bot2IndexEnd + 1; // +1 for colon
+      const directive4IndexEnd = directive4IndexStart + directive4.length;
+      const rules = `${directive1},${bot1}:${directive2},${directive3},${bot2}:${directive4}`;
+      expect(rules.slice(directive1IndexStart, directive1IndexEnd)).toBe(directive1);
+      expect(rules.slice(bot1IndexStart, bot1IndexEnd)).toBe(bot1);
+      expect(rules.slice(directive2IndexStart, directive2IndexEnd)).toBe(directive2);
+      expect(rules.slice(directive3IndexStart, directive3IndexEnd)).toBe(directive3);
+      expect(rules.slice(bot2IndexStart, bot2IndexEnd)).toBe(bot2);
+      expect(rules.slice(directive4IndexStart, directive4IndexEnd)).toBe(directive4);
+      expectParseRules(rules, { allowedBot: bot1 }).toEqual([
+        {
+          directive: directive1,
+          directiveIndexEnd: directive1IndexEnd,
+          directiveIndexStart: directive1IndexStart,
+          directiveRaw: directive1,
+        },
+        {
+          bot: bot1,
+          botIndexEnd: bot1IndexEnd,
+          botIndexStart: bot1IndexStart,
+          botRaw: bot1,
+          directive: directive2,
+          directiveIndexEnd: directive2IndexEnd,
+          directiveIndexStart: directive2IndexStart,
+          directiveRaw: directive2,
+        },
+        {
+          bot: bot1,
+          botIndexEnd: bot1IndexEnd,
+          botIndexStart: bot1IndexStart,
+          botRaw: bot1,
+          directive: directive3,
+          directiveIndexEnd: directive3IndexEnd,
+          directiveIndexStart: directive3IndexStart,
+          directiveRaw: directive3,
+        },
+        {
+          bot: bot2,
+          botIndexEnd: bot2IndexEnd,
+          botIndexStart: bot2IndexStart,
+          botRaw: bot2,
+          error: expect.objectContaining({
+            allowedBot: bot1,
+            bot: bot2,
+            constructor: UnexpectedBotError,
+            index: bot2IndexStart,
+          }),
+        },
+        {
+          bot: bot2,
+          botIndexEnd: bot2IndexEnd,
+          botIndexStart: bot2IndexStart,
+          botRaw: bot2,
+          directive: directive4,
+          directiveIndexEnd: directive4IndexEnd,
+          directiveIndexStart: directive4IndexStart,
+          directiveRaw: directive4,
+        },
+      ]);
+    });
+  });
 });
 
 describe('edge cases', () => {
-  it('optionally trims trailing whitespace from bots', () => {
-    const bot = Fixture.GOOGLE_BOT;
-    const botUntrimmed = `${bot}${Fixture.THREE_SPACES}`;
-    const botIndexStart = 0;
-    const botIndexEnd = botUntrimmed.length;
-    const botTrimmedIndexEnd = bot.length;
-    const directive = RobotDirective.NO_INDEX;
-    const directiveIndexStart = botIndexEnd + 1; // +1 for colon
-    const directiveIndexEnd = directiveIndexStart + directive.length;
-    const rule = `${botUntrimmed}:${directive}`;
-    expect(rule.slice(botIndexStart, botIndexEnd)).toBe(botUntrimmed);
-    expect(rule.slice(botIndexStart, botTrimmedIndexEnd)).toBe(bot);
-    expect(rule.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
-    expectSplitRules(rule).toEqual([
-      {
-        bot: botUntrimmed,
-        botIndexEnd,
-        botIndexStart,
-        botRaw: botUntrimmed,
-        directive,
-        directiveIndexEnd,
-        directiveIndexStart,
-        directiveRaw: directive,
-      },
-    ]);
-    expectSplitRules(rule, true).toEqual([
-      {
-        bot,
-        botIndexEnd: botTrimmedIndexEnd,
-        botIndexStart,
-        botRaw: bot,
-        directive,
-        directiveIndexEnd,
-        directiveIndexStart,
-        directiveRaw: directive,
-      },
-    ]);
-  });
+  it('optionally trims trailing whitespace from bot names', () =>
+    Fixture.WHITESPACES.forEach(whitespace => {
+      const bot = KnownBotName.GOOGLE_BOT;
+      const botUntrimmed = `${bot}${whitespace}`;
+      const botIndexStart = 0;
+      const botIndexEnd = botUntrimmed.length;
+      const botTrimmedIndexEnd = bot.length;
+      const directive = RobotDirective.NO_INDEX;
+      const directiveIndexStart = botIndexEnd + 1; // +1 for colon
+      const directiveIndexEnd = directiveIndexStart + directive.length;
+      const rule = `${botUntrimmed}:${directive}`;
+      expect(rule.slice(botIndexStart, botIndexEnd)).toBe(botUntrimmed);
+      expect(rule.slice(botIndexStart, botTrimmedIndexEnd)).toBe(bot);
+      expect(rule.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
+      expectParseRules(rule).toEqual([
+        {
+          bot: botUntrimmed,
+          botIndexEnd,
+          botIndexStart,
+          botRaw: botUntrimmed,
+          directive,
+          directiveIndexEnd,
+          directiveIndexStart,
+          directiveRaw: directive,
+        },
+      ]);
+      expectParseRules(rule, { trimSpecialTrailingSpace: true }).toEqual([
+        {
+          bot,
+          botIndexEnd: botTrimmedIndexEnd,
+          botIndexStart,
+          botRaw: bot,
+          directive,
+          directiveIndexEnd,
+          directiveIndexStart,
+          directiveRaw: directive,
+        },
+      ]);
+    }));
+
+  it('optionally trims trailing whitespace from allowed bot names', () =>
+    Fixture.WHITESPACES.forEach(whitespace => {
+      const allowedBot = KnownBotName.BING_BOT;
+      const allowedBotUntrimmed = `${allowedBot}${whitespace}`;
+      const bot = KnownBotName.GOOGLE_BOT;
+      const botUntrimmed = `${bot}${whitespace}`;
+      const botIndexStart = 0;
+      const botIndexEnd = bot.length;
+      const botUntrimmedIndexEnd = botIndexEnd + whitespace.length;
+      const directive = RobotDirective.NO_INDEX;
+      const directiveIndexStart = botUntrimmedIndexEnd + 1; // +1 for colon
+      const directiveIndexEnd = directiveIndexStart + directive.length;
+      const rule = `${botUntrimmed}:${directive}`;
+      expect(rule.slice(botIndexStart, botIndexEnd)).toBe(bot);
+      expect(rule.slice(botIndexStart, botUntrimmedIndexEnd)).toBe(botUntrimmed);
+      expect(rule.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
+      expectParseRules(rule, { allowedBot: allowedBotUntrimmed }).toEqual([
+        {
+          bot: botUntrimmed,
+          botIndexEnd: botUntrimmedIndexEnd,
+          botIndexStart,
+          botRaw: botUntrimmed,
+          error: expect.objectContaining({
+            allowedBot: allowedBotUntrimmed,
+            bot: botUntrimmed,
+            constructor: UnexpectedBotError,
+            index: botIndexStart,
+          }),
+        },
+        {
+          bot: botUntrimmed,
+          botIndexEnd: botUntrimmedIndexEnd,
+          botIndexStart,
+          botRaw: botUntrimmed,
+          directive,
+          directiveIndexEnd,
+          directiveIndexStart,
+          directiveRaw: directive,
+        },
+      ]);
+      expectParseRules(rule, {
+        allowedBot: allowedBotUntrimmed,
+        trimSpecialTrailingSpace: true,
+      }).toEqual([
+        {
+          bot,
+          botIndexEnd,
+          botIndexStart,
+          botRaw: bot,
+          error: expect.objectContaining({
+            allowedBot: allowedBot,
+            bot,
+            constructor: UnexpectedBotError,
+            index: botIndexStart,
+          }),
+        },
+        {
+          bot,
+          botIndexEnd,
+          botIndexStart,
+          botRaw: bot,
+          directive,
+          directiveIndexEnd,
+          directiveIndexStart,
+          directiveRaw: directive,
+        },
+      ]);
+    }));
 
   it('optionally trims trailing whitespace from directives that have an argument', () =>
     Fixture.DIRECTIVES_WITH_ARGUMENTS.forEach(({ argument, argumentRaw, directive }) => {
@@ -480,7 +753,7 @@ describe('edge cases', () => {
       const rules = `${whitespace}${directiveUntrimmed}:${argumentRaw}${whitespace}`;
       expect(rules.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
       expect(rules.slice(argumentIndexStart, argumentIndexEnd)).toBe(argumentRaw);
-      expectSplitRules(rules, true).toEqual([
+      expectParseRules(rules, { trimSpecialTrailingSpace: true }).toEqual([
         {
           argument,
           argumentIndexEnd,
@@ -493,6 +766,51 @@ describe('edge cases', () => {
         },
       ]);
     }));
+
+  it('handles bot names differing only in (untrimmed) trailing whitespace via an error', () =>
+    Fixture.WHITESPACES.forEach(whitespace =>
+      Fixture.WHITESPACES.filter(allowedWhitespace => allowedWhitespace !== whitespace).forEach(
+        allowedWhitespace => {
+          const bot = KnownBotName.GOOGLE_BOT;
+          const botUntrimmed = `${bot}${whitespace}`;
+          const allowedBot = `${bot}${allowedWhitespace}`;
+          const botIndexStart = 0;
+          const botIndexEnd = bot.length;
+          const botUntrimmedIndexEnd = botUntrimmed.length;
+          const directive = RobotDirective.NO_INDEX;
+          const directiveIndexStart = botUntrimmedIndexEnd + 1; // +1 for colon
+          const directiveIndexEnd = directiveIndexStart + directive.length;
+          const rule = `${botUntrimmed}:${directive}`;
+          expect(rule.slice(botIndexStart, botUntrimmedIndexEnd)).toBe(botUntrimmed);
+          expect(rule.slice(botIndexStart, botIndexEnd)).toBe(bot);
+          expect(rule.slice(directiveIndexStart, directiveIndexEnd)).toBe(directive);
+          expectParseRules(rule, { allowedBot }).toEqual([
+            {
+              bot: botUntrimmed,
+              botIndexEnd: botUntrimmedIndexEnd,
+              botIndexStart,
+              botRaw: botUntrimmed,
+              error: expect.objectContaining({
+                allowedBot,
+                bot: botUntrimmed,
+                constructor: UnexpectedBotError,
+                index: botIndexStart,
+              }),
+            },
+            {
+              bot: botUntrimmed,
+              botIndexEnd: botUntrimmedIndexEnd,
+              botIndexStart,
+              botRaw: botUntrimmed,
+              directive,
+              directiveIndexEnd,
+              directiveIndexStart,
+              directiveRaw: directive,
+            },
+          ]);
+        }
+      )
+    ));
 
   it('handles directives with (untrimmed) trailing whitespace that have an argument via an error', () =>
     Fixture.DIRECTIVES_WITH_ARGUMENTS_SIMPLIFIED.forEach(
@@ -518,7 +836,7 @@ describe('edge cases', () => {
           expect(rules.slice(rule3DirectiveIndexStart, rule3DirectiveIndexEnd)).toBe(
             rule3DirectiveRaw
           );
-          expectSplitRules(rules).toEqual([
+          expectParseRules(rules).toEqual([
             {
               bot: directive,
               botIndexEnd: rule1BotIndexEnd,
@@ -554,7 +872,7 @@ describe('edge cases', () => {
           const rule1DirectiveIndexStart = rule1BotIndexEnd + 1 + whitespace.length; // +1 for colon
           const rule1DirectiveIndexEnd = rule1DirectiveIndexStart + argumentRaw.length;
           expect(rules.slice(rule1DirectiveIndexStart, rule1DirectiveIndexEnd)).toBe(argumentRaw);
-          expectSplitRules(rules).toEqual([
+          expectParseRules(rules).toEqual([
             {
               bot: directive,
               botIndexEnd: rule1BotIndexEnd,
@@ -626,10 +944,10 @@ describe('edge cases', () => {
             directiveRaw: directive,
             error: expect.any(InvalidDirectiveArgumentError),
           };
-          expectSplitRules(`${appendColon(bot)}${directive}:${invalidArgumentRaw}`).toEqual([
+          expectParseRules(`${appendColon(bot)}${directive}:${invalidArgumentRaw}`).toEqual([
             erroneousRule,
           ]);
-          expectSplitRules(
+          expectParseRules(
             `${appendColon(bot)}${directive}:${invalidArgumentRaw},${directive}:${argumentRaw}`
           ).toEqual([
             erroneousRule,
@@ -689,11 +1007,11 @@ describe('edge cases', () => {
               directiveRaw: directive,
               error: expect.any(UnexpectedDirectiveArgumentError),
             };
-            expectSplitRules(
+            expectParseRules(
               `${appendColon(bot)}${directive}${whitespace}:${whitespace}${argumentInput}`
             ).toEqual([erroneousRule]);
             const directive2 = RobotDirective.NO_INDEX;
-            expectSplitRules(
+            expectParseRules(
               `${appendColon(bot)}${directive}${whitespace}:${whitespace}${argumentInput}${whitespace},${directive2}`
             ).toEqual([
               erroneousRule,
@@ -723,7 +1041,7 @@ describe('edge cases', () => {
             `${appendColon(bot)}${directive}`,
             `${appendColon(bot)}${directive}:${whitespace}`,
           ].forEach(rule =>
-            expectSplitRules(rule).toEqual([
+            expectParseRules(rule).toEqual([
               {
                 bot,
                 botIndexEnd,
@@ -741,7 +1059,7 @@ describe('edge cases', () => {
             `${appendColon(bot)}${directive},${RobotDirective.NO_INDEX}`,
             `${appendColon(bot)}${directive}:${whitespace},${RobotDirective.NO_INDEX}`,
           ].forEach(rules =>
-            expectSplitRules(rules).toEqual([
+            expectParseRules(rules).toEqual([
               {
                 bot,
                 botIndexEnd,
@@ -765,23 +1083,49 @@ describe('edge cases', () => {
               },
             ])
           );
+          if (directive === RobotDirective.UNAVAILABLE_AFTER) {
+            const date = '2001-01-01';
+            expectParseRules(`${appendColon(bot)}${directive}:,${whitespace}${date}`).toEqual([
+              {
+                bot,
+                botIndexEnd,
+                botIndexStart,
+                botRaw: bot,
+                directive,
+                directiveIndexEnd: expect.any(Number),
+                directiveIndexStart: expect.any(Number),
+                directiveRaw: directive,
+                error: expect.any(MissingDirectiveArgumentError),
+              },
+              {
+                bot,
+                botIndexEnd,
+                botIndexStart,
+                botRaw: bot,
+                directiveIndexEnd: expect.any(Number),
+                directiveIndexStart: expect.any(Number),
+                directiveRaw: date,
+                error: expect.any(UnknownDirectiveError),
+              },
+            ]);
+          }
         })
       )
     ));
 
   // This is technically redundant with "handles unknown directives via an error", but it provides some explicit clarity
-  it('handles multiple bots for a single directive via an error', () =>
+  it('handles multiple bot name prefixes for a single directive via an error', () =>
     Fixture.WHITESPACES.forEach(whitespace => {
-      const bot1 = Fixture.GOOGLE_BOT;
+      const bot1 = KnownBotName.GOOGLE_BOT;
       const bot1IndexStart = whitespace.length;
       const bot1IndexEnd = bot1IndexStart + bot1.length;
-      const bot2 = Fixture.BING_BOT;
+      const bot2 = KnownBotName.BING_BOT;
       const bot2IndexStart = bot1IndexEnd + whitespace.length + 1; // +1 for colon
       const bot2IndexEnd = bot2IndexStart + bot2.length;
       const directive = RobotDirective.NO_INDEX;
       const directiveIndexStart = bot2IndexEnd + whitespace.length + 1; // +1 for colon
       const directiveIndexEnd = directiveIndexStart + directive.length;
-      expectSplitRules(
+      expectParseRules(
         `${whitespace}${bot1}:${whitespace}${bot2}:${whitespace}${directive}`
       ).toEqual([
         {
@@ -1013,28 +1357,28 @@ describe('edge cases', () => {
             };
           })(),
           {
-            input: `${Fixture.GOOGLE_BOT}:`,
+            input: `${KnownBotName.GOOGLE_BOT}:`,
             output: [
               {
-                bot: Fixture.GOOGLE_BOT,
-                botIndexEnd: Fixture.GOOGLE_BOT.length,
+                bot: KnownBotName.GOOGLE_BOT,
+                botIndexEnd: KnownBotName.GOOGLE_BOT.length,
                 botIndexStart: 0,
-                botRaw: Fixture.GOOGLE_BOT,
+                botRaw: KnownBotName.GOOGLE_BOT,
                 error: expect.objectContaining({
                   constructor: MissingDirectiveError,
-                  index: Fixture.GOOGLE_BOT.length + 1,
+                  index: KnownBotName.GOOGLE_BOT.length + 1,
                 }),
               },
             ],
           },
           (() => {
-            const bot1 = Fixture.GOOGLE_BOT;
+            const bot1 = KnownBotName.GOOGLE_BOT;
             const bot1IndexStart = 0;
             const bot1IndexEnd = bot1.length;
             const directive = RobotDirective.NO_INDEX;
             const directiveIndexStart = bot1IndexEnd + 1; // +1 for colon
             const directiveIndexEnd = directiveIndexStart + directive.length;
-            const bot2 = Fixture.BING_BOT;
+            const bot2 = KnownBotName.BING_BOT;
             const bot2IndexStart = directiveIndexEnd + 1 + whitespace.length; // +1 for comma
             const bot2IndexEnd = bot2IndexStart + bot2.length;
             return {
@@ -1063,7 +1407,7 @@ describe('edge cases', () => {
               ],
             };
           })(),
-        ].forEach(({ input, output }) => expectSplitRules(input).toEqual(output))
+        ].forEach(({ input, output }) => expectParseRules(input).toEqual(output))
       )
     ));
 
@@ -1241,7 +1585,7 @@ describe('edge cases', () => {
             },
           ],
         },
-      ].forEach(({ input, output }) => expectSplitRules(input).toEqual(output));
+      ].forEach(({ input, output }) => expectParseRules(input).toEqual(output));
     });
   });
 
@@ -1250,7 +1594,7 @@ describe('edge cases', () => {
       (() => {
         const colonIndex = whitespace.length;
         const segment2End = colonIndex + 1 + whitespace.length; // +1 for colon
-        expectSplitRules(`${whitespace}:${whitespace}`).toEqual([
+        expectParseRules(`${whitespace}:${whitespace}`).toEqual([
           {
             error: expect.objectContaining({
               constructor: UnexpectedTokenError,
@@ -1267,14 +1611,14 @@ describe('edge cases', () => {
         ]);
       })();
       (() => {
-        const bot = Fixture.GOOGLE_BOT;
+        const bot = KnownBotName.GOOGLE_BOT;
         const botIndexEnd = bot.length;
         const botIndexStart = 0;
         const erroneousColonIndex = botIndexEnd + 1 + whitespace.length; // +1 for colon
         const directive = RobotDirective.NO_INDEX;
         const directiveIndexStart = erroneousColonIndex + 1; // +1 for colon
         const directiveIndexEnd = directiveIndexStart + directive.length;
-        expectSplitRules(`${bot}:${whitespace}:${directive}`).toEqual([
+        expectParseRules(`${bot}:${whitespace}:${directive}`).toEqual([
           {
             bot,
             botIndexEnd,
@@ -1305,7 +1649,7 @@ describe('edge cases', () => {
         const directive2IndexStart = directive1IndexEnd + 1; // +1 for comma
         const colonIndex = directive2IndexStart + whitespace.length;
         const directive3IndexEnd = colonIndex + 1 + whitespace.length; // +1 for colon
-        expectSplitRules(`${directive1},${whitespace}:${whitespace}`).toEqual([
+        expectParseRules(`${directive1},${whitespace}:${whitespace}`).toEqual([
           {
             directive: directive1,
             directiveIndexEnd: directive1IndexEnd,
@@ -1343,7 +1687,7 @@ describe('edge cases', () => {
         const directive3 = RobotDirective.NO_INDEX;
         const directive3IndexStart = colonIndex + 1; // +1 for colon
         const directive3IndexEnd = directive3IndexStart + directive3.length;
-        expectSplitRules(`${directive1},${whitespace}:${directive3}`).toEqual([
+        expectParseRules(`${directive1},${whitespace}:${directive3}`).toEqual([
           {
             directive: directive1,
             directiveIndexEnd: directive1IndexEnd,
@@ -1371,10 +1715,75 @@ describe('edge cases', () => {
           },
         ]);
       })();
+      (() => {
+        const bot1 = KnownBotName.GOOGLE_BOT;
+        const bot1IndexEnd = bot1.length;
+        const bot1IndexStart = 0;
+        const rule1Index = bot1IndexEnd + 1 + whitespace.length; // +1 for colon
+        const rule2Index = rule1Index + 1 + whitespace.length; // +1 for comma
+        const erroneousColonIndex = rule2Index;
+        const bot2 = KnownBotName.BING_BOT;
+        const bot2IndexStart = erroneousColonIndex + 1; // +1 for colon
+        const bot2IndexEnd = bot2IndexStart + bot2.length;
+        const directive = RobotDirective.NO_INDEX;
+        const directiveIndexStart = bot2IndexEnd + 1; // +1 for colon
+        const directiveIndexEnd = directiveIndexStart + directive.length;
+        expectParseRules(`${bot1}:${whitespace},${whitespace}:${bot2}:${directive}`).toEqual([
+          {
+            bot: bot1,
+            botIndexEnd: bot1IndexEnd,
+            botIndexStart: bot1IndexStart,
+            botRaw: bot1,
+            error: expect.objectContaining({
+              constructor: MissingDirectiveError,
+              index: rule1Index,
+            }),
+          },
+          {
+            bot: bot1,
+            botIndexEnd: bot1IndexEnd,
+            botIndexStart: bot1IndexStart,
+            botRaw: bot1,
+            error: expect.objectContaining({
+              constructor: MissingDirectiveError,
+              index: rule2Index,
+            }),
+          },
+          {
+            bot: bot1,
+            botIndexEnd: bot1IndexEnd,
+            botIndexStart: bot1IndexStart,
+            botRaw: bot1,
+            error: expect.objectContaining({
+              constructor: UnexpectedTokenError,
+              index: erroneousColonIndex,
+              token: COLON,
+            }),
+          },
+          {
+            bot: bot2,
+            botIndexEnd: bot2IndexEnd,
+            botIndexStart: bot2IndexStart,
+            botRaw: bot2,
+            directive,
+            directiveIndexEnd,
+            directiveIndexStart,
+            directiveRaw: directive,
+          },
+        ]);
+      })();
     }));
 
+  it('handles resource-intensive input via an error', () => {
+    const rule = `${RobotDirective.UNAVAILABLE_AFTER}: Jan 1 2001 GMT`;
+    expectParseRules(`${rule}${',GMT'.repeat(8_000)}`).toEqual([{ error: expect.any(RangeError) }]);
+    expectParseRules(rule, { maxInputLength: rule.length - 1 }).toEqual([
+      { error: expect.any(RangeError) },
+    ]);
+  });
+
   it('handles empty input', () =>
-    Fixture.WHITESPACES.forEach(whitespace => expectSplitRules(whitespace).toEqual([])));
+    Fixture.WHITESPACES.forEach(whitespace => expectParseRules(whitespace).toEqual([])));
 
   it(`incorrectly supports some invalid dates for ${RobotDirective.UNAVAILABLE_AFTER}`, () =>
     [
@@ -1383,11 +1792,11 @@ describe('edge cases', () => {
         argumentRaw: '2026-02-30',
       },
       {
-        argument: Date.parse('2000-01-01'),
-        argumentRaw: '0',
+        argument: new Date(2000, 0, 1).getTime(), // Local timezone
+        argumentRaw: '0', // Will parse with local timezone
       },
     ].forEach(({ argument, argumentRaw }) =>
-      expectSplitRules(`${RobotDirective.UNAVAILABLE_AFTER}:${argumentRaw}`).toEqual([
+      expectParseRules(`${RobotDirective.UNAVAILABLE_AFTER}:${argumentRaw}`).toEqual([
         {
           argument,
           argumentIndexEnd: expect.any(Number),

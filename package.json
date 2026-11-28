@@ -8,10 +8,11 @@
   "type": "module",
   "exports": {
     ".": "./dist/index.js",
-    "./splitRules": "./dist/splitRules.js"
+    "./parseRules": "./dist/parseRules.js"
   },
   "dependencies": {
     "deep-freeze-strict": "^1.1.1",
+    "evaluate-value": "^3.0.0",
     "isbot": "^5.2.2",
     "useragent": "^2.3.0"
   },

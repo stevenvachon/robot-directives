@@ -48,9 +48,9 @@ robots.is(RobotDirective.NO_INDEX, {
 A lower-level parser for working with rules directly.
 
 ```js
-import splitRules from 'robot-directives/splitRules';
+import parseRules from 'robot-directives/parseRules';
 
-splitRules('googlebot: nofollow,noindex');
+parseRules('googlebot: nofollow,noindex');
 //-> [{ bot: 'googlebot', directive: RobotDirective.NO_FOLLOW, … }, { bot: 'googlebot', directive: RobotDirective.NO_INDEX, … }]
 ```
 

@@ -8,7 +8,7 @@
   "type": "module",
   "exports": {
     ".": "./dist/index.js",
-    "./splitRules": "./dist/splitRules.js"
+    "./parseRules": "./dist/parseRules.js"
   },
   "dependencies": {
     "deep-freeze-strict": "^1.1.1",

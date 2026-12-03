@@ -10,6 +10,10 @@
 > This library has nothing to do with robots.txt ([RFC 9309](https://rfc-editor.org/info/rfc9309/)) and is not responsible for parsing any HTML.
 
 > [!CAUTION]
+> Behaviors for interpreting parsed directives are based on Google and Bing (as of March 1, 2027) only. Others, such as Yandex have their own
+> quirks that add further complication. If you need support for these bots, consider submitting a pull request.
+
+> [!CAUTION]
 > Date arguments -- such as for `RobotDirective.UNAVAILABLE_AFTER` -- are parsed using [`Date.parse()`](https://mdn.io/Date/parse),
 > which may support nonstandard dates and formats not supported by the major crawlers, making this **unsuitable as a validator**.
 > If you need date validation, consider submitting a pull request.
@@ -56,29 +60,23 @@ splitRules('googlebot: nofollow,noindex');
 
 ## Options
 
-### `allIsReadonly`
-
-Type: `Boolean`  
-Default value: `true`  
-Declaring the `'all'` directive will not affect other directives when `true`. This is how most search crawlers perform.
-
 ### `currentTime`
 
-Type: `Function`  
-Default value: `function(){ return Date.now() }`  
-The date to use when checking if `unavailable_after` has expired.
+Type: `() => number`  
+Default value: `() => Date.now()`  
+The date to use when checking if `RobotDirective.UNAVAILABLE_AFTER` has expired.
 
 ### `restrictive`
 
-Type: `Boolean`  
+Type: `true | () => boolean`  
 Default value: `true`  
-Directive conflicts will be resolved by selecting the most restrictive value. Example: `'noindex,index'` will resolve to `'noindex'` because it is more restrictive. This is how Googlebot behaves, but others may differ.
+Directive conflicts will be resolved by selecting the most restrictive value. Example: `'noindex,index'` will resolve to `'noindex'` because it is more restrictive.
 
 ### `userAgent`
 
-Type: `String`  
+Type: `string`  
 Default value: `''`  
-The HTTP user-agent to use when retrieving instructions via `is()` and `isNot()`.
+The HTTP user-agent to use when retrieving instructions via `RobotDirectives::is()` and `RobotDirectives::isNot()`.
 
 [npm-image]: https://img.shields.io/npm/v/robot-directives
 [npm-url]: https://npmjs.com/robot-directives

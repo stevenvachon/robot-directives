@@ -34,38 +34,41 @@ export const MAX_IMAGE_PREVIEW_VALUES: ReadonlyTypedSet<MaxImagePreview> =
  */
 export enum RobotDirective {
   /**
-   * There are no restrictions for indexing or serving.
-   * This is the default state; explicitly listing it typically has no effect.
+   * Explicitly apply no restrictions for indexing or serving.
+   * This is the default state; using it typically has no effect.
    */
   ALL = 'all',
   /**
-   * Allow a cached copy of the page to be shown in search results.
-   * Treated as an alias of {@link CACHE | `RobotDirective.CACHE`} by search engines.
+   * Explicitly allow a cached copy of the page to be shown in search results.
+   * This is the default when {@link NO_ARCHIVE | `RobotDirective.NO_ARCHIVE`} is not specified.
+   * @deprecated Non-standard directive; never officially supported.
    */
   ARCHIVE = 'archive',
   /**
-   * Allow a cached copy of the page to be shown in search results.
-   * Treated as an alias of {@link ARCHIVE | `RobotDirective.ARCHIVE`} by search engines.
+   * Explicitly allow a cached copy of the page to be shown in search results.
+   * This is the default when {@link NO_CACHE | `RobotDirective.NO_CACHE`} is not specified.
+   * @deprecated Non-standard directive; never officially supported.
    */
   CACHE = 'cache',
   /**
-   * Follow links on the page.
+   * Explicitly follow links on the page.
    * This is the default when {@link NO_FOLLOW | `RobotDirective.NO_FOLLOW`} is not specified.
    */
   FOLLOW = 'follow',
   /**
-   * Allow images on the page to be indexed.
+   * Explicitly allow images on the page to be indexed.
    * This is the default when {@link NO_IMAGE_INDEX | `RobotDirective.NO_IMAGE_INDEX`} is not specified.
+   * @deprecated Non-standard directive; never officially supported.
    */
   IMAGE_INDEX = 'imageindex', // cspell:ignore imageindex
   /**
-   * Allow the page to be shown in search results.
+   * Explicitly allow the page to be shown in search results.
    * This is the default when {@link NO_INDEX | `RobotDirective.NO_INDEX`} is not specified.
    */
   INDEX = 'index',
   /**
-   * Allow the page to be indexed when it is embedded in another page (iframe or similar),
-   * even if {@link NO_INDEX | `RobotDirective.NO_INDEX`} is also specified.
+   * Allow the page to be indexed when it is embedded in another page (iframe or similar)
+   * despite {@link NO_INDEX | `RobotDirective.NO_INDEX`} also being specified.
    * Has no effect without {@link NO_INDEX | `RobotDirective.NO_INDEX`}.
    */
   INDEX_IF_EMBEDDED = 'indexifembedded', // cspell:ignore indexifembedded
@@ -74,79 +77,82 @@ export enum RobotDirective {
    */
   MAX_IMAGE_PREVIEW = 'max-image-preview',
   /**
-   * Limit the text snippet in search results to the specified number of characters.
-   * `0` is equivalent to {@link NO_SNIPPET | `RobotDirective.NO_SNIPPET`};
-   * `-1` means unlimited.
+   * Limit the text snippet in search results to the specified number of characters. Note:
+   * - `0` means no text snippet, which _for Google_ is equivalent to {@link NO_SNIPPET | `RobotDirective.NO_SNIPPET`}.
+   * - `-1` means unlimited.
    */
   MAX_SNIPPET = 'max-snippet',
   /**
-   * Limit a video preview in search results to a specified number of seconds.
-   * `0` means no video preview;
-   * `-1` means unlimited.
+   * Limit a video preview in search results to a specified number of seconds. Note:
+   * - `0` means no video preview.
+   * - `-1` means unlimited.
    */
   MAX_VIDEO_PREVIEW = 'max-video-preview',
   /**
-   * Do not show a cached copy of the page in search results.
-   * Treated as an alias of {@link NO_CACHE | `RobotDirective.NO_CACHE`} by search engines.
+   * Disallow a cached copy of the page to be shown in search results. Note:
+   * - **Google**: Ignored because its cache is no longer publicly exposed.
    */
   NO_ARCHIVE = 'noarchive',
   /**
-   * Do not show a cached copy of the page in search results.
-   * Treated as an alias of {@link NO_ARCHIVE | `RobotDirective.NO_ARCHIVE`} by search engines.
+   * Disallow a cached copy of the page to be shown in search results. Note:
+   * - **Google**: Ignored. Was never supported.
    */
   NO_CACHE = 'nocache',
   /**
-   * Do not follow links on the page.
+   * Disallow following links on the page.
    */
   NO_FOLLOW = 'nofollow',
   /**
-   * Do not index images on the page.
+   * Disallow indexing images on the page.
    */
   NO_IMAGE_INDEX = 'noimageindex', // cspell:ignore noimageindex
   /**
-   * Do not show the page in search results.
+   * Disallow the page from being shown in search results.
    */
   NO_INDEX = 'noindex',
   /**
-   * Do not use the Open Directory Project description in search results.
-   * @deprecated
+   * Disallow using the Open Directory Project (ODP) title and description in search results.
+   * @deprecated Obsolete.
    */
   NO_ODP = 'noodp', // cspell:ignore noodp
   /**
-   * Do not show a "sitelinks" search box for this page in Google search results.
-   * @deprecated
+   * Disallow a "sitelinks" search box for the page in _Google_ search results.
+   * @deprecated Obsolete.
    */
   NO_SITELINKS_SEARCH_BOX = 'nositelinkssearchbox', // cspell:ignore nositelinkssearchbox
   /**
-   * Do not show a text snippet or video preview in search results.
+   * Disallow a text snippet or video preview in search results. Note:
+   * - **Bing**: Suppresses preview thumbnails (regardless of any {@link MaxImagePreview | `MaxImagePreview`} value).
    */
   NO_SNIPPET = 'nosnippet', // cspell:ignore nosnippet
   /**
-   * Do not offer a translation of the page in search results.
+   * Disallow offering a translation of the page in search results.
    */
   NO_TRANSLATE = 'notranslate', // cspell:ignore notranslate
   /**
-   * Equivalent to `noindex, nofollow` ({@link NO_INDEX | `RobotDirective.NO_INDEX`},
-   * {@link NO_FOLLOW | `RobotDirective.NO_FOLLOW`}).
+   * Apply `"noindex, nofollow"` ({@link NO_INDEX | `RobotDirective.NO_INDEX`}, {@link NO_FOLLOW | `RobotDirective.NO_FOLLOW`}).
    */
   NONE = 'none',
   /**
-   * Allow using the Open Directory Project description in search results.
-   * @deprecated
+   * Explicitly allow using the Open Directory Project (ODP) title and description in search results.
+   * This is the default when {@link NO_ODP | `RobotDirective.NO_ODP`} is not specified.
+   * @deprecated Non-standard directive; never officially supported.
    */
   ODP = 'odp',
   /**
-   * Allow a text snippet or video preview in search results.
+   * Explicitly allow a text snippet or video preview in search results.
    * This is the default when {@link NO_SNIPPET | `RobotDirective.NO_SNIPPET`} is not specified.
+   * @deprecated Non-standard directive; never officially supported.
    */
   SNIPPET = 'snippet',
   /**
-   * Allow offering a translation of the page in search results.
+   * Explicitly allow offering a translation of the page in search results.
    * This is the default when {@link NO_TRANSLATE | `RobotDirective.NO_TRANSLATE`} is not specified.
+   * @deprecated Non-standard directive; never officially supported.
    */
   TRANSLATE = 'translate',
   /**
-   * Do not show the page in search results after the specified date/time.
+   * Disallow the page from being shown in search results after a specified date/time.
    */
   UNAVAILABLE_AFTER = 'unavailable_after',
 }

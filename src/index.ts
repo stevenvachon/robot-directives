@@ -1,176 +1,152 @@
-"use strict";
-const constants       = require("./constants");
-const group           = require("./group");
-const _is             = require("./is");
-const parseBotAgent   = require("./parseBotAgent");
-const parseDirectives = require("./parseDirectives");
-const splitDirectives = require("./splitDirectives");
+import {
+  type EvaluateRulesOptions,
+  is,
+  isNot,
+  oneIs,
+  oneIsNot,
+  type ValidRobotRule,
+} from './evaluateRules.ts';
+import { MaxImagePreview, RobotDirective, ROBOTS } from './constants.ts';
+import parseRules, { type RobotRule, type ParseRulesOptions } from './parseRules.ts';
+import userAgentLib from 'useragent';
 
-const deepFreeze = require("deep-freeze-node");
+export { RobotDirectiveAffirmation, RobotDirectiveNegation } from './constants.ts';
 
-const defaultOptions =
-{
-	allIsReadonly: true,
-	currentTime: () => Date.now(),
-	restrictive: true,
-	userAgent: ""
-};
+export { RobotDirective, ROBOTS };
 
+type ErrorHandler = (error: Error) => void;
 
+interface PrivateRobotDirectivesOptions extends EvaluateRulesOptions, ParseRulesOptions {}
 
-const is = (instance, directive, options, inverted, any) =>
-{
-	let bot = instance.bot;
-
-	if (options == null)
-	{
-		options = instance.options;
-	}
-	else
-	{
-		// @todo use evaluate-value
-		options = { ...instance.options, ...options };
-
-		if (options.userAgent !== instance.options.userAgent)
-		{
-			bot = parseBotAgent(options.userAgent);
-		}
-	}
-
-	if (instance.needsRefresh)
-	{
-		instance.needsRefresh = false;
-
-		refresh(instance.directives_flat, instance.directives, options);
-	}
-
-	if (instance.directives_flat[bot] == null)
-	{
-		bot = "robots";
-	}
-
-	return _is(instance.directives_flat[bot], directive, options, inverted, any);
-};
-
-
-
-/*
-	Possibly update multiple values as a result of a single value change.
-*/
-const refresh = (target, source, options) => Object.keys(source).forEach(key =>
-{
-	// `target.robots` is a reference, so it needn't be cloned
-	if (key !== "robots")
-	{
-		// If agent group not yet defined
-		if (target[key] == null)
-		{
-			target[key] = group.blank();
-		}
-
-		// Set base as [a copy of] global
-		Object.assign(target[key], target.robots);
-
-		// Apply overrides
-		group.merge(target[key], source[key], options);
-	}
-});
-
-
-
-class RobotDirectives
-{
-	constructor(options)
-	{
-		this.directives      = { robots: group.initial()        };
-		this.directives_flat = { robots: this.directives.robots };
-
-		this.options = { ...defaultOptions, ...options };
-
-		this.bot = parseBotAgent(this.options.userAgent);
-
-		this.needsRefresh = false;
-	}
-
-
-
-	header(value)
-	{
-		value = splitDirectives(value);
-
-		const bot = parseBotAgent(value.prefix);
-		let prefix;
-
-		if (bot === "robots")
-		{
-			prefix = value.prefix;
-		}
-
-		if (parseDirectives(bot, prefix, value.values, this))
-		{
-			this.needsRefresh = true;
-		}
-
-		return this;
-	}
-
-
-
-	is(directive, options)
-	{
-		return is(this, directive, options, false, false);
-	}
-
-
-
-	isNot(directive, options)
-	{
-		return is(this, directive, options, true, false);
-	}
-
-
-
-	meta(name, content)
-	{
-		content = splitDirectives(content);
-
-		// Compensate for any data from unfavorable HTML
-		name = name.trim().toLowerCase();
-
-		if (parseDirectives(name, content.prefix, content.values, this))
-		{
-			this.needsRefresh = true;
-		}
-
-		return this;
-	}
-
-
-
-	oneIs(directive, options)
-	{
-		return is(this, directive, options, false, true);
-	}
-
-
-
-	oneIsNot(directive, options)
-	{
-		return is(this, directive, options, true, true);
-	}
-
-
-
-	static isBot(botAgent)
-	{
-		return parseBotAgent(botAgent) !== "robots";
-	}
+export interface RobotDirectivesOptions
+  extends Partial<Omit<EvaluateRulesOptions, 'userBot'>>, ParseRulesOptions {
+  /** The HTTP user-agent to use when evaluating rules. */
+  userAgent?: string;
 }
 
+const parseOptions = (options?: Readonly<RobotDirectivesOptions>) => {
+  if (options?.userAgent === undefined) {
+    return options;
+  }
+  const { userAgent, ...rest } = options;
+  const { family } = userAgentLib.parse(userAgent);
+  return {
+    ...rest,
+    userBot: family === 'Other' ? undefined : family.toLowerCase(),
+  };
+};
 
+/**
+ * Parse and evaluate robot directive rules from HTML meta and HTTP headers.
+ */
+export default class RobotDirectives {
+  #errorHandler?: ErrorHandler;
+  readonly #options: Readonly<PrivateRobotDirectivesOptions>;
+  readonly #rules: ValidRobotRule[] = [];
 
-Object.assign(RobotDirectives, constants);
+  constructor({
+    currentTime = Date.now,
+    maxImagePreview = MaxImagePreview.STANDARD,
+    maxSnippet = -1,
+    maxVideoPreview = -1,
+    restrictive = true,
+    ...options
+  }: Readonly<RobotDirectivesOptions> = {}) {
+    this.#options = {
+      ...parseOptions(options),
+      currentTime,
+      maxImagePreview,
+      maxSnippet,
+      maxVideoPreview,
+      restrictive,
+    };
+  }
 
+  /**
+   * Parse and store rules from an HTTP `X-Robots-Tag` header with existing rules.
+   * @see https://mdn.io/HTTP/Reference/Headers/X-Robots-Tag
+   * @example new RobotDirectives().header('noindex');
+   */
+  header(value: string) {
+    return this.rules(parseRules(value, this.#options));
+  }
 
+  /**
+   * Determine whether _all_ `directives` match the result of evaluating stored rules.
+   * @param options Optionally override instance options.
+   */
+  is(
+    directives: RobotDirective | Readonly<RobotDirective[]>,
+    options?: Readonly<RobotDirectivesOptions>
+  ) {
+    return is(directives, this.#rules, this.#options, parseOptions(options));
+  }
 
-module.exports = deepFreeze(RobotDirectives);
+  /**
+   * Determine whether _all_ `directives` do _not_ match the result of evaluating stored rules.
+   * @param options Optionally override instance options.
+   */
+  isNot(
+    directives: RobotDirective | Readonly<RobotDirective[]>,
+    options?: Readonly<RobotDirectivesOptions>
+  ) {
+    return isNot(directives, this.#rules, this.#options, parseOptions(options));
+  }
+
+  /**
+   * Parse and store rules from an HTML `<meta>` element with existing rules.
+   * @param name The `name` attribute's value.
+   * @param content The `content` attribute's value.
+   * @see https://mdn.io/HTML/Reference/Elements/meta/name/robots
+   * @example new RobotDirectives().meta('robots', 'noindex');
+   * @todo empty `name`?
+   */
+  meta(name: string, content: string) {
+    content = content.trim(); // HTML always trims its attributes
+    name = name.trim(); // HTML always trims its attributes
+    return this.rules(
+      parseRules(`${name.toLowerCase() === ROBOTS ? '' : `${name}: `}${content}`, this.#options)
+    );
+  }
+
+  /**
+   * Determine whether at least one directive within `directives` matches the result of evaluating the stored rules.
+   * @param options Optionally override instance options.
+   */
+  oneIs(directives: Readonly<RobotDirective[]>, options?: Readonly<RobotDirectivesOptions>) {
+    return oneIs(directives, this.#rules, this.#options, parseOptions(options));
+  }
+
+  /**
+   * Determine whether at least one directive within `directives` does _not_ match the result of evaluating stored rules.
+   * @param options Optionally override instance options.
+   */
+  oneIsNot(directives: Readonly<RobotDirective[]>, options?: Readonly<RobotDirectivesOptions>) {
+    return oneIsNot(directives, this.#rules, this.#options, parseOptions(options));
+  }
+
+  /**
+   * Set the parse error `handler`, replacing any previous.
+   */
+  onParseError(handler: ErrorHandler) {
+    this.#errorHandler = handler;
+    return this;
+  }
+
+  /**
+   * Store already-parsed `rules` with existing rules.
+   * @see {@link parseRules | `parseRules()`}
+   */
+  rules(rules: Readonly<RobotRule[]>) {
+    this.#rules.push(
+      ...rules.filter(rule => {
+        if (rule.error) {
+          this.#errorHandler?.(rule.error);
+        }
+        // TODO: more refined filtering? maybe a `throw` when it's unusable?
+        return !rule.error;
+      })
+    );
+    return this;
+  }
+}
